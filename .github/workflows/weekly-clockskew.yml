@@ -54,7 +54,7 @@ jobs:
         run: |
           SEEDS="${{ github.event.inputs.seeds || '10' }}"
           POINTS="${{ github.event.inputs.points || '10000' }}"
-          sudo env "PATH=$PATH" go run ./cmd/rift run experiments/w-06-clock-skew-timebased.yaml --seeds "$SEEDS" --points "$POINTS" --out results
+          sudo env "PATH=$PATH" go run ./cmd/rift run experiments/w-06-clock-skew-timebased.yaml --seeds "$SEEDS" --points "$POINTS" --fresh-cluster --out results
           sudo chown -R "$(id -u):$(id -g)" results
           for d in results/*/; do
             [ -f "${d}run.json" ] && python analysis/report.py "$d"

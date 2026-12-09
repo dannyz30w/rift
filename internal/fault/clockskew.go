@@ -17,6 +17,8 @@ func ApplyClockSkew(ctx context.Context, runner CmdRunner, container string, ske
 	if err != nil {
 		return 0, fmt.Errorf("resolve container PID: %w", err)
 	}
+	// Note: pinned epochd v0.9.0 (`faketimectl inject --time`) strictly requires
+	// RFC3339 (second resolution) and rejects RFC3339Nano timestamps.
 	targetTime := time.Now().UTC().Add(time.Duration(skewMs) * time.Millisecond).Format(time.RFC3339)
 	if _, err := runner.Run(ctx, "faketimectl", "inject",
 		"--pid", fmt.Sprintf("%d", pid),

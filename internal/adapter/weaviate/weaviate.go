@@ -417,27 +417,42 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 }
 
 // ReadStrongKeys reads each key using consistency_level=ALL (falling back to QUORUM)
-// so S reflects the strongest read Weaviate's API offers.
+// with node failover so S reflects the strongest read Weaviate's API offers.
 func (c *Client) ReadStrongKeys(ctx context.Context, keys []uint64) ([]adapter.Point, error) {
 	out := make([]adapter.Point, 0, len(keys))
-	base := c.nodes[0].Addr
+	preferred := 0
+
+	tryNodes := func(pathAndQuery string) (weaviateObject, int, error) {
+		var lastErr error
+		n := len(c.nodes)
+		for off := 0; off < n; off++ {
+			idx := (preferred + off) % n
+			var obj weaviateObject
+			status, err := c.doJSONWithStatus(ctx, http.MethodGet, c.nodes[idx].Addr+pathAndQuery, nil, &obj)
+			if err == nil || status == http.StatusNotFound {
+				preferred = idx
+				return obj, status, nil
+			}
+			lastErr = err
+		}
+		return weaviateObject{}, 0, lastErr
+	}
+
 	for _, k := range keys {
 		uuid := KeyToUUID(k)
-		u := fmt.Sprintf("%s/v1/objects/%s/%s?include=vector&consistency_level=ALL", base, url.PathEscape(c.className), uuid)
-		var obj weaviateObject
-		status, err := c.doJSONWithStatus(ctx, http.MethodGet, u, nil, &obj)
+		basePath := fmt.Sprintf("/v1/objects/%s/%s?include=vector&consistency_level=", url.PathEscape(c.className), uuid)
+		obj, status, err := tryNodes(basePath + "ALL")
 		if status == http.StatusNotFound {
 			continue
 		}
 		if err != nil {
-			// Fallback to QUORUM if a replica is still recovering.
-			uQ := fmt.Sprintf("%s/v1/objects/%s/%s?include=vector&consistency_level=QUORUM", base, url.PathEscape(c.className), uuid)
-			statusQ, errQ := c.doJSONWithStatus(ctx, http.MethodGet, uQ, nil, &obj)
-			if statusQ == http.StatusNotFound {
+			// Fallback to QUORUM across reachable nodes if a replica is unavailable.
+			obj, status, err = tryNodes(basePath + "QUORUM")
+			if status == http.StatusNotFound {
 				continue
 			}
-			if errQ != nil {
-				return nil, errQ
+			if err != nil {
+				return nil, err
 			}
 		}
 		out = append(out, obj.toPoint(k))

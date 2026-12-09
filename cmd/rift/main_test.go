@@ -42,3 +42,10 @@ func TestFormatKeyTraceInterleavesOpsAndFaults(t *testing.T) {
 		t.Fatalf("expected fault interleaved at t=15ms between t=10ms and t=20ms ops, got: %v", lines)
 	}
 }
+
+func TestCmdRunRejectsInvalidPointsOverride(t *testing.T) {
+	err := cmdRun([]string{"../../experiments/toyrep-clean.yaml", "--points", "10"})
+	if err == nil || !strings.Contains(err.Error(), "hot_set_size") {
+		t.Fatalf("expected hot_set_size validation failure when --points 10 overrides points < hot_set_size=20, got: %v", err)
+	}
+}

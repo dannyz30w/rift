@@ -171,10 +171,13 @@ def test_generate_run_report_reuses_go_recall_csv(tmp_path: Path) -> None:
     (run_dir / "history.jsonl").write_text(json.dumps({"kind": "upsert", "call": 100000000, "return": 102000000, "err_class": "ok"}) + "\n", encoding="utf-8")
     # Pre-existing Go-generated recall.csv should be reused without needing vectors in stored_state.json
     (run_dir / "recall.csv").write_text(
-        "phase,query_index,exact_recall,hit_count,top_k,latency_ms\npost_quiesce,0,0.900000,10,10,1.250\n",
+        "phase,query_index,exact_recall,hit_count,top_k,stale_hits,latency_ms\n"
+        "post_quiesce,0,0.900000,10,10,3,1.250\n",
         encoding="utf-8",
     )
     out = generate_run_report(run_dir)
     assert out.exists()
-    assert "0.9000" in out.read_text(encoding="utf-8")
+    html = out.read_text(encoding="utf-8")
+    assert "0.9000" in html
+    assert "<td>3</td>" in html
     assert (run_dir / "charts" / "timeline.png").exists()

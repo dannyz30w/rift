@@ -136,3 +136,38 @@ func TestWeaviateAdapterAndUUIDRoundTrip(t *testing.T) {
 		t.Fatalf("expected indeterminate on HTTP 500, got %q", cls)
 	}
 }
+
+func TestReadStrongKeysNodeFailover(t *testing.T) {
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("node1 down"))
+	}))
+	defer deadSrv.Close()
+
+	uuid7 := KeyToUUID(7)
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/objects/Rift_w01/"+uuid7 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         uuid7,
+				"properties": map[string]any{"rift_key": 7, "rift_rev": 4},
+				"vector":     []float32{1, 0},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer healthySrv.Close()
+
+	c := New([]adapter.Node{
+		{Name: "node1", Addr: deadSrv.URL},
+		{Name: "node2", Addr: healthySrv.URL},
+	})
+	c.className = "Rift_w01"
+	pts, err := c.ReadStrongKeys(context.Background(), []uint64{7})
+	if err != nil {
+		t.Fatalf("ReadStrongKeys should fail over to node2: %v", err)
+	}
+	if len(pts) != 1 || pts[0].ID != 7 || pts[0].Rev != 4 {
+		t.Fatalf("unexpected ReadStrongKeys result: %+v", pts)
+	}
+}

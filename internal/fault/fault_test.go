@@ -138,6 +138,15 @@ func TestDockerFaultDriverMoveAndKillUsesPlacementAndRestartsSidecar(t *testing.
 	if !sawKillC2 || !sawStartC2 || !sawRestartS2 {
 		t.Fatalf("expected kill c2, start c2, restart s2 sidecar; got cmds=%+v", runner.cmds)
 	}
+
+	// Completed kill+start must prune c2 from d.killedNodes so HealAll does NOT double-restart c2/s2.
+	beforeHeal := len(runner.cmds)
+	if err := drv.HealAll(context.Background()); err != nil {
+		t.Fatalf("HealAll: %v", err)
+	}
+	if len(runner.cmds) != beforeHeal {
+		t.Fatalf("expected HealAll after completed fault to run 0 commands, ran %+v", runner.cmds[beforeHeal:])
+	}
 }
 
 func TestHealAllOnCanceledContext(t *testing.T) {

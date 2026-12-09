@@ -169,7 +169,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		return nil, err
 	}
 	served.PhaseTimes["baseline"] = rec.Clock().Now()
-	served.Phases["baseline"] = r.captureQueries(ctx, nodes, "", queries, false)
+	served.Phases["baseline"] = r.captureQueries(ctx, nodes, nil, queries, false)
 
 	// Phase 2: Fault Window + Concurrent Clients
 	faultWindow := time.Duration(r.exp.Workload.FaultSec) * time.Second
@@ -181,14 +181,13 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		faultCtx, cancelFaults := context.WithTimeout(ctx, faultWindow+5*time.Second)
 		defer cancelFaults()
 
-		avoidNode := ""
+		avoidNodes := make(map[string]bool)
 		halfSec := int(r.exp.Workload.FaultSec / 2)
 		for _, fSpec := range r.exp.Faults {
 			if (fSpec.Kind == "kill_restart" || fSpec.Kind == "kill_leader" || fSpec.Kind == "stop_start" || fSpec.Kind == "pause" || fSpec.Kind == "move_and_kill_sender") &&
 				fSpec.NodeIndex >= 0 && fSpec.NodeIndex < len(nodes) &&
 				halfSec >= fSpec.AtSec && (fSpec.DurationSec <= 0 || halfSec <= fSpec.AtSec+fSpec.DurationSec+1) {
-				avoidNode = nodes[fSpec.NodeIndex].Name
-				break
+				avoidNodes[nodes[fSpec.NodeIndex].Name] = true
 			}
 		}
 
@@ -245,9 +244,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			case <-time.After(half):
 			}
 			served.PhaseTimes["fault"] = rec.Clock().Now()
-			served.Phases["fault"] = r.captureQueries(faultCtx, nodes, avoidNode, queries, false)
+			served.Phases["fault"] = r.captureQueries(faultCtx, nodes, avoidNodes, queries, false)
 			if r.exp.Workload.ExactSearchDuringFault && r.exp.Target == "qdrant" {
-				served.Phases["fault_exact"] = r.captureQueries(faultCtx, nodes, avoidNode, queries, true)
+				served.Phases["fault_exact"] = r.captureQueries(faultCtx, nodes, avoidNodes, queries, true)
 			}
 		}()
 
@@ -266,16 +265,17 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
-	// Wait briefly for cluster nodes to pass health checks after heal.
+	// Wait for cluster nodes to pass health checks after heal (allow up to 60s for full-cluster crash Raft election).
 	if cc, ok := r.store.(adapter.ClusterController); ok {
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(60 * time.Second)
+	healthWaitLoop:
 		for time.Now().Before(deadline) {
 			if err := cc.HealthCheck(ctx); err == nil {
 				break
 			}
 			select {
 			case <-ctx.Done():
-				break
+				break healthWaitLoop
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
@@ -300,7 +300,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 	served.PhaseTimes["post_quiesce"] = rec.Clock().Now()
-	served.Phases["post_quiesce"] = r.captureQueries(ctx, nodes, "", queries, false)
+	served.Phases["post_quiesce"] = r.captureQueries(ctx, nodes, nil, queries, false)
 
 	// Dump S from every node + strongest read
 	stored := history.StoredState{
@@ -856,14 +856,21 @@ func (r *Runner) runQuiesceAndProbe(
 	return probes, convergedAtMs
 }
 
-func (r *Runner) captureQueries(ctx context.Context, nodes []adapter.Node, avoidNode string, queries [][]float32, exact bool) []history.QuerySnapshot {
+func (r *Runner) captureQueries(ctx context.Context, nodes []adapter.Node, avoidNodes map[string]bool, queries [][]float32, exact bool) []history.QuerySnapshot {
 	snaps := make([]history.QuerySnapshot, len(queries))
-	snapCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	snapTimeout := 45 * time.Second
+	for _, f := range r.exp.Faults {
+		if f.Kind == "netem_delay" || f.Kind == "netem_loss" {
+			snapTimeout = 60 * time.Second
+			break
+		}
+	}
+	snapCtx, cancel := context.WithTimeout(ctx, snapTimeout)
 	defer cancel()
 
 	var candidates []string
 	for _, n := range nodes {
-		if n.Name != avoidNode {
+		if !avoidNodes[n.Name] {
 			candidates = append(candidates, n.Name)
 		}
 	}
@@ -873,28 +880,45 @@ func (r *Runner) captureQueries(ctx context.Context, nodes []adapter.Node, avoid
 		}
 	}
 
-	nodeIdx := 0
-	for i, q := range queries {
-		node := candidates[nodeIdx%len(candidates)]
-		t0 := time.Now()
-		hits, err := r.store.Search(snapCtx, q, r.exp.Workload.TopK, adapter.SearchOpts{
-			Node:        node,
-			Consistency: r.exp.SearchOpts.Consistency,
-			Exact:       exact || r.exp.SearchOpts.Exact,
-		})
-		latMs := float64(time.Since(t0).Nanoseconds()) / 1e6
-		errClass := "ok"
-		if err != nil {
-			errClass = "indeterminate"
-			nodeIdx++
-		}
-		snaps[i] = history.QuerySnapshot{
-			QueryIndex: i,
-			Hits:       hits,
-			ErrClass:   errClass,
-			LatencyMs:  latMs,
-		}
+	const workers = 4
+	jobs := make(chan int, len(queries))
+	var rrIdx atomic.Uint64
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				q := queries[i]
+				idx := int(rrIdx.Load() % uint64(len(candidates)))
+				node := candidates[idx]
+				t0 := time.Now()
+				hits, err := r.store.Search(snapCtx, q, r.exp.Workload.TopK, adapter.SearchOpts{
+					Node:        node,
+					Consistency: r.exp.SearchOpts.Consistency,
+					Exact:       exact || r.exp.SearchOpts.Exact,
+				})
+				latMs := float64(time.Since(t0).Nanoseconds()) / 1e6
+				errClass := "ok"
+				if err != nil {
+					errClass = "indeterminate"
+					rrIdx.Add(1)
+				}
+				snaps[i] = history.QuerySnapshot{
+					QueryIndex: i,
+					Hits:       hits,
+					ErrClass:   errClass,
+					LatencyMs:  latMs,
+				}
+			}
+		}()
 	}
+	for i := range queries {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 	return snaps
 }
 

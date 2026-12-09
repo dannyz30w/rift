@@ -105,6 +105,7 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
 		if startErr == nil {
 			restartSidecar(target)
+			d.pruneKilled(target.Container)
 		}
 		if opErr == nil {
 			opErr = startErr
@@ -127,10 +128,13 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		time.Sleep(dur)
 		effEndNano = d.now()
 		for _, n := range d.nodes {
-			if _, err := d.runner.Run(ctx, "docker", "start", n.Container); err != nil && opErr == nil {
-				opErr = err
+			if _, err := d.runner.Run(ctx, "docker", "start", n.Container); err != nil {
+				if opErr == nil {
+					opErr = err
+				}
 			} else {
 				restartSidecar(n)
+				d.pruneKilled(n.Container)
 			}
 		}
 		details = "all nodes killed & restarted"
@@ -147,6 +151,7 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
 		if startErr == nil {
 			restartSidecar(target)
+			d.pruneKilled(target.Container)
 		}
 		if opErr == nil {
 			opErr = startErr
@@ -162,6 +167,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		time.Sleep(dur)
 		effEndNano = d.now()
 		_, unpErr := d.runner.Run(ctx, "docker", "unpause", target.Container)
+		if unpErr == nil {
+			d.prunePaused(target.Container)
+		}
 		if opErr == nil {
 			opErr = unpErr
 		}
@@ -176,6 +184,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 			time.Sleep(dur)
 			effEndNano = d.now()
 			opErr = HealPartitionRules(ctx, d.runner, rules)
+			if opErr == nil {
+				d.prunePartitionRules(rules)
+			}
 		}
 	case "asymmetric_partition":
 		peerIdx := 0
@@ -195,6 +206,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		if opErr == nil {
 			time.Sleep(dur)
 			opErr = HealPartitionRules(ctx, d.runner, rules)
+			if opErr == nil {
+				d.prunePartitionRules(rules)
+			}
 		}
 	case "bridge_partition":
 		if len(d.nodes) < 3 {
@@ -215,16 +229,14 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		if opErr == nil {
 			time.Sleep(dur)
 			opErr = HealPartitionRules(ctx, d.runner, rules)
+			if opErr == nil {
+				d.prunePartitionRules(rules)
+			}
 		}
 	case "netem_delay":
 		opErr = ApplyNetemDelay(ctx, d.runner, target.Container, spec.DurationSec, spec.DelayMs, spec.JitterMs)
 	case "netem_loss":
-		rules, lossErr := ApplyNetemAndIngressLoss(ctx, d.runner, target, d.nodes, spec.DurationSec, spec.LossPct)
-		if len(rules) > 0 {
-			d.mu.Lock()
-			d.ingressLossRules = append(d.ingressLossRules, rules...)
-			d.mu.Unlock()
-		}
+		_, lossErr := ApplyNetemAndIngressLoss(ctx, d.runner, target, d.nodes, spec.DurationSec, spec.LossPct)
 		opErr = lossErr
 	case "move_shard", "move_and_kill_sender":
 		senderNode := target
@@ -273,6 +285,7 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 				_, startErr := d.runner.Run(ctx, "docker", "start", senderNode.Container)
 				if startErr == nil {
 					restartSidecar(senderNode)
+					d.pruneKilled(senderNode.Container)
 				}
 				if opErr == nil {
 					opErr = startErr
@@ -290,6 +303,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		if opErr == nil {
 			time.Sleep(dur)
 			opErr = ResetClockSkew(ctx, d.runner, pid)
+			if opErr == nil {
+				d.pruneSkewPID(pid)
+			}
 		}
 	default:
 		opErr = fmt.Errorf("unknown fault kind %q", spec.Kind)
@@ -347,6 +363,56 @@ func (d *DockerFaultDriver) HealAll(ctx context.Context) error {
 		_ = ResetClockSkew(cleanCtx, d.runner, p)
 	}
 	return nil
+}
+
+func (d *DockerFaultDriver) pruneKilled(container string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.killedNodes = removeAllStrings(d.killedNodes, container)
+}
+
+func (d *DockerFaultDriver) prunePaused(container string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pausedNodes = removeAllStrings(d.pausedNodes, container)
+}
+
+func (d *DockerFaultDriver) prunePartitionRules(healed []PartitionRule) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	healedSet := make(map[PartitionRule]bool, len(healed))
+	for _, r := range healed {
+		healedSet[r] = true
+	}
+	kept := d.partitionRules[:0]
+	for _, r := range d.partitionRules {
+		if !healedSet[r] {
+			kept = append(kept, r)
+		}
+	}
+	d.partitionRules = kept
+}
+
+func (d *DockerFaultDriver) pruneSkewPID(pid int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kept := d.skewedPIDs[:0]
+	for _, p := range d.skewedPIDs {
+		if p != pid {
+			kept = append(kept, p)
+		}
+	}
+	d.skewedPIDs = kept
+}
+
+func removeAllStrings(slice []string, target string) []string {
+	kept := slice[:0]
+	for _, s := range slice {
+		if s != target {
+			kept = append(kept, s)
+		}
+	}
+	return kept
 }
 
 func (d *DockerFaultDriver) now() int64 {

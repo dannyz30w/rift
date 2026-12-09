@@ -124,7 +124,7 @@ jobs:
         run: |
           SEEDS="${{ github.event.inputs.seeds || '20' }}"
           POINTS="${{ github.event.inputs.points || '10000' }}"
-          go run ./cmd/rift run "${{ matrix.file }}" --seeds "$SEEDS" --points "$POINTS" --out results
+          go run ./cmd/rift run "${{ matrix.file }}" --seeds "$SEEDS" --points "$POINTS" --fresh-cluster --out results
           for d in results/*/; do
             [ -f "${d}run.json" ] && python analysis/report.py "$d"
           done

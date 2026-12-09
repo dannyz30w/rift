@@ -1,6 +1,9 @@
 package checker
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"rift/internal/adapter"
@@ -150,5 +153,69 @@ func TestFindIllegalWriteAcksAndGhostSearchHits(t *testing.T) {
 	})
 	if len(ghosts) != 1 || ghosts[0].Key != 9 {
 		t.Fatalf("expected ghost search hit for deleted key 9, got %+v", ghosts)
+	}
+
+	// Q-07 setup: RF=3, WCF=2 under kill_all_restart must flag ok writes unconditionally.
+	q07Exp := baseToyRepExperiment("Q-07-UNIT", "Full cluster crash", []string{"Q2"})
+	q07Exp.Target = "qdrant"
+	q07Exp.Collection.ReplicationFactor = 3
+	q07Exp.Collection.WriteConsistencyFactor = 2
+	q07Exp.WriteOpts.Consistency = ""
+	q07Faults := []history.FaultEvent{
+		{Kind: "kill_all_restart", Target: "all", StartNano: 500, EndNano: 3000, EffectiveStartNano: 800, EffectiveEndNano: 2500},
+	}
+	illegalQ07 := findIllegalWriteAcks(q07Exp, ops, q07Faults)
+	if len(illegalQ07) != 1 || illegalQ07[0].Key != 7 {
+		t.Fatalf("expected kill_all_restart illegal ack for key 7 even at WCF=2, got %+v", illegalQ07)
+	}
+}
+
+func TestFaultPhaseRecallAtTimeAndRecallCSVStaleHits(t *testing.T) {
+	exp := baseToyRepExperiment("TEST-FAULT-RECALL", "Fault recall point-in-time + stale_hits CSV", []string{"W4", "Q6"})
+	exp.Checks.Porcupine = false
+	exp.Workload.Dim = 2
+
+	// At fault cutoff t=1500, key 1 is rev=1 ([1,0]), while key 2 is not yet inserted (post-quiesce rev=2 at t=2500).
+	ops := []history.Op{
+		{Key: 1, Kind: "upsert", Rev: 1, Call: 100, Return: 200, ErrClass: "ok"},
+		{Key: 1, Kind: "upsert", Rev: 2, Call: 2000, Return: 2500, ErrClass: "ok"},
+	}
+	postStored := map[uint64]adapter.Point{
+		1: {ID: 1, Rev: 2, Vector: []float32{0, 1}}, // post-quiesce vector orthogonal to query [1,0]
+	}
+	faultMap := buildStoredMapAtTime(42, 2, postStored, nil, ops, 1500)
+	if pt, ok := faultMap[1]; !ok || pt.Rev != 1 {
+		t.Fatalf("expected fault-time rev=1 for key 1, got (%+v, %v)", pt, ok)
+	}
+
+	// Verify CompareThreeStatesWithMeta evaluates fault phase against fault-time S and emits stale_hits in recall.csv.
+	stored := history.StoredState{
+		InitialRevs:       map[uint64]uint64{1: 1},
+		StrongDump:        []adapter.Point{{ID: 1, Rev: 2, Vector: []float32{0, 1}}},
+		PostQuiesceAgreed: true,
+	}
+	served := history.ServedQueries{
+		TopK:       1,
+		Queries:    [][]float32{{0, 1}},
+		PhaseTimes: map[string]int64{"baseline": 50, "fault": 1500, "post_quiesce": 3000},
+		Phases: map[string][]history.QuerySnapshot{
+			"post_quiesce": {{QueryIndex: 0, ErrClass: "ok", LatencyMs: 1.5, Hits: []adapter.Hit{{ID: 1, Rev: 1, Score: 0.9}}}},
+		},
+	}
+	ts := CompareThreeStatesWithMeta(exp, history.RunMeta{Seed: 42}, ops, stored, served)
+	if len(ts.RecallRows) != 1 || ts.RecallRows[0].StaleHits != 1 {
+		t.Fatalf("expected StaleHits=1 in RecallRows, got %+v", ts.RecallRows)
+	}
+	csvPath := filepath.Join(t.TempDir(), "recall.csv")
+	if err := WriteRecallCSV(csvPath, ts.RecallRows); err != nil {
+		t.Fatalf("WriteRecallCSV: %v", err)
+	}
+	raw, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatalf("read recall.csv: %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, "stale_hits") || !strings.Contains(s, "post_quiesce,0,1.000000,1,1,1,1.500") {
+		t.Fatalf("unexpected recall.csv content:\n%s", s)
 	}
 }

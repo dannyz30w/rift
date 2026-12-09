@@ -39,6 +39,7 @@ type RecallRow struct {
 	Recall     float64
 	HitCount   int
 	TopK       int
+	StaleHits  int
 	LatencyMs  float64
 }
 
@@ -337,8 +338,12 @@ func CompareThreeStatesWithMeta(
 			findings.GhostSearchHits = findGhostSearchHits(storedMap, expected, served.Phases["post_quiesce"])
 		}
 
-		faultStale := countStaleSearchHitsAtTime(storedMap, stored.InitialRevs, ops, served.PhaseTimes["fault"], served.Phases["fault"])
-		quiesceStale := countStaleSearchHitsAtTime(storedMap, nil, nil, 0, served.Phases["post_quiesce"])
+		baselineRef := buildRefRevMap(storedMap, stored.InitialRevs, ops, served.PhaseTimes["baseline"])
+		faultRef := buildRefRevMap(storedMap, stored.InitialRevs, ops, served.PhaseTimes["fault"])
+		quiesceRef := buildRefRevMap(storedMap, nil, nil, 0)
+
+		faultStale := countStaleFromRef(faultRef, served.Phases["fault"])
+		quiesceStale := countStaleFromRef(quiesceRef, served.Phases["post_quiesce"])
 		if faultStale > 0 && quiesceStale == 0 {
 			findings.TransientIndexLag = faultStale
 		} else if quiesceStale > 0 {
@@ -346,20 +351,21 @@ func CompareThreeStatesWithMeta(
 		}
 
 		if exp.Checks.Recall {
-			baselineMap := buildBaselineStoredMap(meta.Seed, exp.Workload.Dim, storedMap, stored.InitialRevs, ops, served.PhaseTimes["baseline"])
+			baselineMap := buildStoredMapAtTime(meta.Seed, exp.Workload.Dim, storedMap, stored.InitialRevs, ops, served.PhaseTimes["baseline"])
 			if snaps, ok := served.Phases["baseline"]; ok && len(snaps) > 0 {
-				r, misses, rows := computeExactRecall("baseline", baselineMap, served.Queries, snaps, served.TopK)
+				r, misses, rows := computeExactRecall("baseline", baselineMap, baselineRef, served.Queries, snaps, served.TopK)
 				findings.ExactRecallBaseline = r
 				findings.ApproximationMisses += misses
 				findings.RecallRows = append(findings.RecallRows, rows...)
 			}
+			faultMap := buildStoredMapAtTime(meta.Seed, exp.Workload.Dim, storedMap, stored.InitialRevs, ops, served.PhaseTimes["fault"])
 			if snaps, ok := served.Phases["fault"]; ok && len(snaps) > 0 {
-				r, _, rows := computeExactRecall("fault", storedMap, served.Queries, snaps, served.TopK)
+				r, _, rows := computeExactRecall("fault", faultMap, faultRef, served.Queries, snaps, served.TopK)
 				findings.ExactRecallFault = r
 				findings.RecallRows = append(findings.RecallRows, rows...)
 			}
 			if snaps, ok := served.Phases["post_quiesce"]; ok && len(snaps) > 0 {
-				r, misses, rows := computeExactRecall("post_quiesce", storedMap, served.Queries, snaps, served.TopK)
+				r, misses, rows := computeExactRecall("post_quiesce", storedMap, quiesceRef, served.Queries, snaps, served.TopK)
 				findings.ExactRecallQuiesce = r
 				findings.ApproximationMisses += misses
 				findings.RecallRows = append(findings.RecallRows, rows...)
@@ -373,7 +379,7 @@ func CompareThreeStatesWithMeta(
 func findIllegalWriteAcks(exp *config.Experiment, ops []history.Op, faults []history.FaultEvent) []KeyAnomaly {
 	strictAll := strings.EqualFold(exp.WriteOpts.Consistency, "ALL") ||
 		(exp.Target == "qdrant" && exp.Collection.ReplicationFactor >= 3 && exp.Collection.WriteConsistencyFactor >= exp.Collection.ReplicationFactor)
-	if !strictAll || len(faults) == 0 {
+	if len(faults) == 0 {
 		return nil
 	}
 	var out []KeyAnomaly
@@ -384,10 +390,18 @@ func findIllegalWriteAcks(exp *config.Experiment, ops []history.Op, faults []his
 		if strings.Contains(ev.Details, "fault error:") {
 			continue
 		}
+		isFullOutage := ev.Kind == "kill_all_restart"
+		if !isFullOutage && !strictAll {
+			continue
+		}
 		switch ev.Kind {
 		case "kill_restart", "kill_leader", "kill_all_restart", "stop_start", "pause", "partition", "move_and_kill_sender":
 		default:
 			continue
+		}
+		expectedMsg := "unavailable_reject_all_write"
+		if isFullOutage {
+			expectedMsg = "unavailable_reject_all_nodes_down"
 		}
 		for _, op := range ops {
 			if (op.Kind != "upsert" && op.Kind != "delete") || op.ErrClass != "ok" {
@@ -396,7 +410,7 @@ func findIllegalWriteAcks(exp *config.Experiment, ops []history.Op, faults []his
 			if op.Call >= ev.EffectiveStartNano && op.Return <= ev.EffectiveEndNano {
 				out = append(out, KeyAnomaly{
 					Key:      op.Key,
-					Expected: "unavailable_reject_all_write",
+					Expected: expectedMsg,
 					Observed: fmt.Sprintf("ok %s rev=%d inside %s on %s", op.Kind, op.Rev, ev.Kind, ev.Target),
 				})
 			}
@@ -461,27 +475,27 @@ func findGhostSearchHits(storedMap map[uint64]adapter.Point, expected map[uint64
 	return out
 }
 
-func buildBaselineStoredMap(
+func buildStoredMapAtTime(
 	seed int64,
 	dim int,
 	postStored map[uint64]adapter.Point,
 	initialRevs map[uint64]uint64,
 	ops []history.Op,
-	baselineCutoff int64,
+	cutoffNano int64,
 ) map[uint64]adapter.Point {
-	if baselineCutoff <= 0 || len(ops) == 0 {
+	if cutoffNano <= 0 || len(ops) == 0 {
 		return postStored
 	}
-	stateAtBase := make(map[uint64]uint64, len(initialRevs)+64)
+	stateAtTime := make(map[uint64]uint64, len(initialRevs)+64)
 	for k, rev := range initialRevs {
 		if rev > 0 {
-			stateAtBase[k] = rev
+			stateAtTime[k] = rev
 		}
 	}
-	// Apply acknowledged ops ordered by Return <= baselineCutoff.
+	// Apply acknowledged ops ordered by Return <= cutoffNano.
 	var pre []history.Op
 	for _, op := range ops {
-		if (op.Kind == "upsert" || op.Kind == "delete") && op.ErrClass == "ok" && op.Return <= baselineCutoff {
+		if (op.Kind == "upsert" || op.Kind == "delete") && op.ErrClass == "ok" && op.Return <= cutoffNano {
 			pre = append(pre, op)
 		}
 	}
@@ -490,14 +504,14 @@ func buildBaselineStoredMap(
 	for _, op := range pre {
 		touched[op.Key] = true
 		if op.Kind == "delete" {
-			delete(stateAtBase, op.Key)
-		} else if op.Rev > stateAtBase[op.Key] {
-			stateAtBase[op.Key] = op.Rev
+			delete(stateAtTime, op.Key)
+		} else if op.Rev > stateAtTime[op.Key] {
+			stateAtTime[op.Key] = op.Rev
 		}
 	}
-	// Also identify keys touched AFTER baseline so removed/updated hot keys aren't leaked from postStored.
+	// Identify keys touched AFTER cutoffNano so removed/updated hot keys aren't leaked from postStored.
 	for _, op := range ops {
-		if (op.Kind == "upsert" || op.Kind == "delete") && op.Return > baselineCutoff {
+		if (op.Kind == "upsert" || op.Kind == "delete") && op.Return > cutoffNano {
 			touched[op.Key] = true
 		}
 	}
@@ -509,7 +523,7 @@ func buildBaselineStoredMap(
 			out[id] = pt
 		}
 	}
-	for id, rev := range stateAtBase {
+	for id, rev := range stateAtTime {
 		if sp, ok := postStored[id]; ok && sp.Rev == rev && len(sp.Vector) > 0 {
 			out[id] = sp
 			continue
@@ -528,16 +542,12 @@ func buildBaselineStoredMap(
 	return out
 }
 
-func countStaleSearchHitsAtTime(
+func buildRefRevMap(
 	storedMap map[uint64]adapter.Point,
 	initialRevs map[uint64]uint64,
 	ops []history.Op,
 	cutoffNano int64,
-	snaps []history.QuerySnapshot,
-) int {
-	if len(snaps) == 0 {
-		return 0
-	}
+) map[uint64]uint64 {
 	refRev := make(map[uint64]uint64, len(storedMap))
 	if cutoffNano > 0 && len(ops) > 0 {
 		for k, rev := range initialRevs {
@@ -559,12 +569,15 @@ func countStaleSearchHitsAtTime(
 				refRev[op.Key] = op.Rev
 			}
 		}
-	} else {
-		for id, sp := range storedMap {
-			refRev[id] = sp.Rev
-		}
+		return refRev
 	}
+	for id, sp := range storedMap {
+		refRev[id] = sp.Rev
+	}
+	return refRev
+}
 
+func countStaleFromRef(refRev map[uint64]uint64, snaps []history.QuerySnapshot) int {
 	stale := 0
 	for _, sn := range snaps {
 		if sn.ErrClass != "ok" {
@@ -599,7 +612,7 @@ func WriteRecallCSV(path string, rows []RecallRow) error {
 	defer f.Close()
 
 	w := csv.NewWriter(f)
-	if err := w.Write([]string{"phase", "query_index", "exact_recall", "hit_count", "top_k", "latency_ms"}); err != nil {
+	if err := w.Write([]string{"phase", "query_index", "exact_recall", "hit_count", "top_k", "stale_hits", "latency_ms"}); err != nil {
 		return err
 	}
 	for _, r := range rows {
@@ -609,6 +622,7 @@ func WriteRecallCSV(path string, rows []RecallRow) error {
 			fmt.Sprintf("%.6f", r.Recall),
 			strconv.Itoa(r.HitCount),
 			strconv.Itoa(r.TopK),
+			strconv.Itoa(r.StaleHits),
 			fmt.Sprintf("%.3f", r.LatencyMs),
 		}); err != nil {
 			return err
@@ -618,7 +632,7 @@ func WriteRecallCSV(path string, rows []RecallRow) error {
 	return w.Error()
 }
 
-func computeExactRecall(phase string, storedMap map[uint64]adapter.Point, queries [][]float32, snaps []history.QuerySnapshot, topK int) (float64, int, []RecallRow) {
+func computeExactRecall(phase string, storedMap map[uint64]adapter.Point, refRev map[uint64]uint64, queries [][]float32, snaps []history.QuerySnapshot, topK int) (float64, int, []RecallRow) {
 	if topK <= 0 {
 		topK = 10
 	}
@@ -664,8 +678,12 @@ func computeExactRecall(phase string, storedMap map[uint64]adapter.Point, querie
 					continue
 				}
 				servedSet := make(map[uint64]bool, len(sn.Hits))
+				staleHits := 0
 				for _, h := range sn.Hits {
 					servedSet[h.ID] = true
+					if expRev, ok := refRev[h.ID]; ok && h.Rev > 0 && expRev > h.Rev {
+						staleHits++
+					}
 				}
 				hits := 0
 				misses := 0
@@ -687,6 +705,7 @@ func computeExactRecall(phase string, storedMap map[uint64]adapter.Point, querie
 						Recall:     rec,
 						HitCount:   len(sn.Hits),
 						TopK:       len(exactIDs),
+						StaleHits:  staleHits,
 						LatencyMs:  sn.LatencyMs,
 					},
 				}

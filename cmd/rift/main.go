@@ -141,6 +141,9 @@ func cmdRun(args []string) error {
 	}
 	if opts.points > 0 {
 		exp.Workload.Points = opts.points
+		if err := exp.Validate(); err != nil {
+			return err
+		}
 	}
 
 	seeds := exp.Seeds
@@ -239,7 +242,7 @@ func resetClusterForSeed(ctx context.Context, exp *config.Experiment) error {
 	}
 	if cc, ok := store.(adapter.ClusterController); ok {
 		defer cc.Close()
-		deadline := time.Now().Add(60 * time.Second)
+		deadline := time.Now().Add(90 * time.Second)
 		for time.Now().Before(deadline) {
 			if herr := cc.HealthCheck(ctx); herr == nil {
 				return nil
