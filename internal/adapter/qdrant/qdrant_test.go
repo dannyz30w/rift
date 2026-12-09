@@ -1,0 +1,111 @@
+package qdrant
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"rift/internal/adapter"
+)
+
+func TestQdrantAdapterEndpointsAndErrorClassification(t *testing.T) {
+	var seenUpsertQuery string
+	var seenExact bool
+	var seenSearchConsistency string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "1.20.3"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/collections/test_col":
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": true})
+		case r.Method == http.MethodPut && r.URL.Path == "/collections/test_col":
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": true})
+		case r.Method == http.MethodPut && r.URL.Path == "/collections/test_col/points":
+			seenUpsertQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"status": "completed"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": []map[string]any{
+					{"id": 7, "payload": map[string]any{"rift_rev": 3}, "vector": []float32{1, 0}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points/search":
+			seenSearchConsistency = r.URL.Query().Get("consistency")
+			var body struct {
+				Params struct {
+					Exact bool `json:"exact"`
+				} `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenExact = body.Params.Exact
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": []map[string]any{
+					{"id": 7, "score": 0.99, "payload": map[string]any{"rift_rev": 3}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points/scroll":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"points":           []map[string]any{{"id": 7, "payload": map[string]any{"rift_rev": 3}, "vector": []float32{1, 0}}},
+					"next_page_offset": nil,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points/delete":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("node shutting down"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := New([]adapter.Node{{Name: "qdrant-node1", Addr: srv.URL}})
+	ctx := context.Background()
+
+	ver, err := c.Version(ctx)
+	if err != nil || ver != "1.20.3" {
+		t.Fatalf("Version got (%q, %v)", ver, err)
+	}
+	if err := c.Setup(ctx, adapter.CollectionConfig{
+		Name: "test_col", Dim: 2, Distance: "cosine", ReplicationFactor: 3, WriteConsistencyFactor: 3,
+	}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if err := c.Upsert(ctx, adapter.Point{ID: 7, Rev: 3, Vector: []float32{1, 0}}, adapter.WriteOpts{
+		Node: "qdrant-node1", Wait: true, Ordering: "strong",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if !strings.Contains(seenUpsertQuery, "wait=true") || !strings.Contains(seenUpsertQuery, "ordering=strong") {
+		t.Fatalf("unexpected upsert query %q", seenUpsertQuery)
+	}
+
+	pt, found, err := c.Get(ctx, 7, adapter.ReadOpts{Node: "qdrant-node1", Consistency: "majority"})
+	if err != nil || !found || pt.Rev != 3 {
+		t.Fatalf("Get got (%+v, %v, %v)", pt, found, err)
+	}
+
+	hits, err := c.Search(ctx, []float32{1, 0}, 5, adapter.SearchOpts{Node: "qdrant-node1", Consistency: "quorum", Exact: true})
+	if err != nil || len(hits) != 1 || !seenExact || seenSearchConsistency != "quorum" {
+		t.Fatalf("Search got (%+v, %v) exact=%v cons=%q", hits, err, seenExact, seenSearchConsistency)
+	}
+
+	dump, err := c.Dump(ctx, "qdrant-node1")
+	if err != nil || len(dump) != 1 || dump[0].Rev != 3 {
+		t.Fatalf("Dump got (%+v, %v)", dump, err)
+	}
+
+	// HTTP 503 on delete must be classified as indeterminate, never definite.
+	delErr := c.Delete(ctx, 7, adapter.WriteOpts{Node: "qdrant-node1", Wait: true})
+	if cls := adapter.ClassifyError(delErr); cls != "indeterminate" {
+		t.Fatalf("expected indeterminate for HTTP 503, got %q (%v)", cls, delErr)
+	}
+	// Pre-DB validation error must be definite.
+	if cls := adapter.ClassifyError(c.Upsert(ctx, adapter.Point{ID: 0}, adapter.WriteOpts{})); cls != "definite" {
+		t.Fatalf("expected definite for id=0, got %q", cls)
+	}
+}
