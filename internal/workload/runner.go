@@ -178,7 +178,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	var faultWG sync.WaitGroup
 
 	if faultWindow > 0 {
-		faultCtx, cancelFaults := context.WithTimeout(ctx, faultWindow+5*time.Second)
+		faultCtx, cancelFaults := context.WithTimeout(ctx, faultWindow+15*time.Second)
 		defer cancelFaults()
 
 		avoidNodes := make(map[string]bool)
@@ -353,7 +353,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 
 	for _, n := range nodes {
-		pts, derr := r.store.Dump(ctx, n.Name)
+		dumpCtx, cancelDump := context.WithTimeout(ctx, 30*time.Second)
+		pts, derr := r.store.Dump(dumpCtx, n.Name)
+		cancelDump()
 		if derr != nil {
 			stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("dump %s: %v", n.Name, derr))
 		} else {
@@ -365,7 +367,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 	if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
 		for _, n := range holderNodes {
-			lpts, lerr := li.DumpNodeLocal(ctx, n.Name, inspectKeys)
+			localCtx, cancelLocal := context.WithTimeout(ctx, 30*time.Second)
+			lpts, lerr := li.DumpNodeLocal(localCtx, n.Name, inspectKeys)
+			cancelLocal()
 			if lerr != nil {
 				stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("local_dump %s: %v", n.Name, lerr))
 			} else {
@@ -374,7 +378,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 	if sr, ok := r.store.(adapter.StrongKeyReader); ok && len(inspectKeys) > 0 {
-		strongPts, serr := sr.ReadStrongKeys(ctx, inspectKeys)
+		strongCtx, cancelStrong := context.WithTimeout(ctx, 45*time.Second)
+		strongPts, serr := sr.ReadStrongKeys(strongCtx, inspectKeys)
+		cancelStrong()
 		if serr != nil {
 			stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("strong_read: %v", serr))
 		} else {
@@ -815,7 +821,9 @@ func (r *Runner) runQuiesceAndProbe(
 		nodeMaps := make(map[string]map[uint64]uint64, len(probeNodes))
 		if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
 			for _, n := range probeNodes {
-				pts, err := li.DumpNodeLocal(ctx, n.Name, hotKeys)
+				probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
+				pts, err := li.DumpNodeLocal(probeCtx, n.Name, hotKeys)
+				cancelProbe()
 				if err == nil {
 					m := make(map[uint64]uint64, len(pts))
 					for _, p := range pts {

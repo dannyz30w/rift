@@ -164,6 +164,11 @@ func (c *Client) Setup(ctx context.Context, cfg adapter.CollectionConfig) error 
 			"deletionStrategy": delStrat,
 		},
 	}
+	if cfg.ShardNumber > 0 {
+		body["shardingConfig"] = map[string]any{
+			"desiredCount": cfg.ShardNumber,
+		}
+	}
 	return c.doJSON(ctx, http.MethodPost, base+"/v1/schema", body, nil)
 }
 
@@ -401,6 +406,9 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 	out := make([]adapter.Point, 0, len(keys))
 	base := c.nodeAddr(node)
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		uuid := KeyToUUID(k)
 		u := fmt.Sprintf("%s/v1/objects/%s/%s?node_name=%s", base, url.PathEscape(c.className), uuid, url.QueryEscape(node))
 		var obj weaviateObject
@@ -409,6 +417,10 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 			continue
 		}
 		if err != nil {
+			// On multi-shard RF < N clusters a node does not host every shard.
+			if strings.Contains(strings.ToLower(err.Error()), "does not exist locally") {
+				continue
+			}
 			return nil, err
 		}
 		out = append(out, obj.toPoint(k))
@@ -416,8 +428,8 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 	return out, nil
 }
 
-// ReadStrongKeys reads each key using consistency_level=ALL (falling back to QUORUM)
-// with node failover so S reflects the strongest read Weaviate's API offers.
+// ReadStrongKeys reads each key using consistency_level=ALL (falling back to QUORUM,
+// and to ONE on NoAutomatedResolution read-repair conflicts) with node failover.
 func (c *Client) ReadStrongKeys(ctx context.Context, keys []uint64) ([]adapter.Point, error) {
 	out := make([]adapter.Point, 0, len(keys))
 	preferred := 0
@@ -438,7 +450,18 @@ func (c *Client) ReadStrongKeys(ctx context.Context, keys []uint64) ([]adapter.P
 		return weaviateObject{}, 0, lastErr
 	}
 
+	isConflictErr := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		lower := strings.ToLower(err.Error())
+		return strings.Contains(lower, "read repair error") || strings.Contains(lower, "conflict")
+	}
+
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		uuid := KeyToUUID(k)
 		basePath := fmt.Sprintf("/v1/objects/%s/%s?include=vector&consistency_level=", url.PathEscape(c.className), uuid)
 		obj, status, err := tryNodes(basePath + "ALL")
@@ -446,12 +469,21 @@ func (c *Client) ReadStrongKeys(ctx context.Context, keys []uint64) ([]adapter.P
 			continue
 		}
 		if err != nil {
-			// Fallback to QUORUM across reachable nodes if a replica is unavailable.
 			obj, status, err = tryNodes(basePath + "QUORUM")
 			if status == http.StatusNotFound {
 				continue
 			}
 			if err != nil {
+				if isConflictErr(err) {
+					obj1, status1, err1 := tryNodes(basePath + "ONE")
+					if err1 != nil {
+						return nil, err1
+					}
+					if status1 != http.StatusNotFound {
+						out = append(out, obj1.toPoint(k))
+					}
+					continue
+				}
 				return nil, err
 			}
 		}
@@ -480,7 +512,7 @@ func (c *Client) LeaderNode(ctx context.Context) (string, error) {
 	return c.nodes[0].Name, nil
 }
 
-func (c *Client) MoveShardOrReplica(ctx context.Context, fromNode, toNode string) error {
+func (c *Client) shardPlacements(ctx context.Context) (map[string][]string, error) {
 	var nodesResp struct {
 		Nodes []struct {
 			Name   string `json:"name"`
@@ -490,56 +522,18 @@ func (c *Client) MoveShardOrReplica(ctx context.Context, fromNode, toNode string
 			} `json:"shards"`
 		} `json:"nodes"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, c.nodeAddr(fromNode)+"/v1/nodes?output=verbose", nil, &nodesResp); err != nil {
-		return err
-	}
-	var shardName string
-	for _, nd := range nodesResp.Nodes {
-		if nd.Name == fromNode {
-			for _, sh := range nd.Shards {
-				if strings.EqualFold(sh.Class, c.className) {
-					shardName = sh.Name
-					break
-				}
-			}
-		}
-	}
-	if shardName == "" {
-		return fmt.Errorf("no shard found on %s for class %s", fromNode, c.className)
-	}
-	body := map[string]any{
-		"sourceNode": fromNode,
-		"targetNode": toNode,
-		"collection": c.className,
-		"shard":      shardName,
-		"type":       "MOVE",
-	}
-	return c.doJSON(ctx, http.MethodPost, c.nodeAddr(fromNode)+"/v1/replication/replicate", body, nil)
-}
-
-// ShardHolders returns node names that currently hold a shard for the active class.
-func (c *Client) ShardHolders(ctx context.Context) ([]string, error) {
-	var nodesResp struct {
-		Nodes []struct {
-			Name   string `json:"name"`
-			Shards []struct {
-				Class string `json:"class"`
-			} `json:"shards"`
-		} `json:"nodes"`
-	}
 	var lastErr error
 	for _, n := range c.nodes {
 		if err := c.doJSON(ctx, http.MethodGet, n.Addr+"/v1/nodes?output=verbose", nil, &nodesResp); err == nil {
-			var holders []string
+			byShard := make(map[string][]string)
 			for _, nd := range nodesResp.Nodes {
 				for _, sh := range nd.Shards {
 					if strings.EqualFold(sh.Class, c.className) {
-						holders = append(holders, nd.Name)
-						break
+						byShard[sh.Name] = append(byShard[sh.Name], nd.Name)
 					}
 				}
 			}
-			return holders, nil
+			return byShard, nil
 		} else {
 			lastErr = err
 		}
@@ -547,30 +541,103 @@ func (c *Client) ShardHolders(ctx context.Context) ([]string, error) {
 	return nil, lastErr
 }
 
-// FindMovePair selects a Weaviate node holding the shard and a peer lacking it.
+func (c *Client) MoveShardOrReplica(ctx context.Context, fromNode, toNode string) error {
+	placements, err := c.shardPlacements(ctx)
+	if err != nil {
+		return err
+	}
+	var fallbackShard string
+	var chosenShard string
+	for shName, holders := range placements {
+		hasFrom, hasTo := false, false
+		for _, h := range holders {
+			if h == fromNode {
+				hasFrom = true
+			}
+			if h == toNode {
+				hasTo = true
+			}
+		}
+		if hasFrom {
+			if fallbackShard == "" {
+				fallbackShard = shName
+			}
+			if !hasTo {
+				chosenShard = shName
+				break
+			}
+		}
+	}
+	if chosenShard == "" {
+		chosenShard = fallbackShard
+	}
+	if chosenShard == "" {
+		return fmt.Errorf("no shard found on %s for class %s", fromNode, c.className)
+	}
+	body := map[string]any{
+		"sourceNode": fromNode,
+		"targetNode": toNode,
+		"collection": c.className,
+		"shard":      chosenShard,
+		"type":       "MOVE",
+	}
+	return c.doJSON(ctx, http.MethodPost, c.nodeAddr(fromNode)+"/v1/replication/replicate", body, nil)
+}
+
+// ShardHolders returns node names that currently hold at least one shard for the active class.
+func (c *Client) ShardHolders(ctx context.Context) ([]string, error) {
+	placements, err := c.shardPlacements(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var holders []string
+	for _, n := range c.nodes {
+		for _, ndList := range placements {
+			for _, h := range ndList {
+				if h == n.Name && !seen[n.Name] {
+					seen[n.Name] = true
+					holders = append(holders, n.Name)
+				}
+			}
+		}
+	}
+	return holders, nil
+}
+
+// FindMovePair selects a Weaviate (fromNode, toNode) pair where at least one shard is held by fromNode and absent on toNode.
 func (c *Client) FindMovePair(ctx context.Context) (string, string, error) {
-	holders, err := c.ShardHolders(ctx)
+	placements, err := c.shardPlacements(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	if len(holders) == 0 {
-		return "", "", fmt.Errorf("no shard holders found for class %s", c.className)
+	if len(placements) == 0 {
+		return "", "", fmt.Errorf("no shards found for class %s", c.className)
 	}
-	holderSet := make(map[string]bool, len(holders))
-	for _, h := range holders {
-		holderSet[h] = true
-	}
-	for _, n := range c.nodes {
-		if !holderSet[n.Name] {
-			return holders[0], n.Name, nil
+	for _, holders := range placements {
+		if len(holders) == 0 {
+			continue
+		}
+		holderSet := make(map[string]bool, len(holders))
+		for _, h := range holders {
+			holderSet[h] = true
+		}
+		for _, n := range c.nodes {
+			if !holderSet[n.Name] {
+				return holders[0], n.Name, nil
+			}
 		}
 	}
-	for _, n := range c.nodes {
-		if n.Name != holders[0] {
-			return holders[0], n.Name, nil
+	// Fallback only when every node holds every shard.
+	holders, _ := c.ShardHolders(ctx)
+	if len(holders) > 0 {
+		for _, n := range c.nodes {
+			if n.Name != holders[0] {
+				return holders[0], n.Name, nil
+			}
 		}
 	}
-	return "", "", fmt.Errorf("cannot find distinct move target from %s", holders[0])
+	return "", "", fmt.Errorf("cannot find distinct move pair for class %s", c.className)
 }
 
 // WaitForActiveTransfer polls Weaviate's replication endpoint for an active transfer.

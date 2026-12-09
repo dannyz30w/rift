@@ -85,9 +85,13 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 	var details string
 	var effStartNano, effEndNano int64
 
-	restartSidecar := func(n adapter.Node) {
+	recoveryContext := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 30*time.Second)
+	}
+
+	restartSidecar := func(rctx context.Context, n adapter.Node) {
 		if n.Sidecar != "" {
-			_, _ = d.runner.Run(ctx, "docker", "restart", n.Sidecar)
+			_, _ = d.runner.Run(rctx, "docker", "restart", n.Sidecar)
 		}
 	}
 
@@ -102,11 +106,13 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		}
 		time.Sleep(dur)
 		effEndNano = d.now()
-		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
+		recCtx, recCancel := recoveryContext()
+		_, startErr := d.runner.Run(recCtx, "docker", "start", target.Container)
 		if startErr == nil {
-			restartSidecar(target)
+			restartSidecar(recCtx, target)
 			d.pruneKilled(target.Container)
 		}
+		recCancel()
 		if opErr == nil {
 			opErr = startErr
 		}
@@ -117,26 +123,52 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 			d.killedNodes = append(d.killedNodes, n.Container)
 		}
 		d.mu.Unlock()
+
+		var killWG sync.WaitGroup
+		var errMu sync.Mutex
 		for _, n := range d.nodes {
-			if _, err := d.runner.Run(ctx, "docker", "kill", n.Container); err != nil && opErr == nil {
-				opErr = err
-			}
+			node := n
+			killWG.Add(1)
+			go func() {
+				defer killWG.Done()
+				if _, err := d.runner.Run(ctx, "docker", "kill", node.Container); err != nil {
+					errMu.Lock()
+					if opErr == nil {
+						opErr = err
+					}
+					errMu.Unlock()
+				}
+			}()
 		}
+		killWG.Wait()
+
 		if opErr == nil {
 			effStartNano = d.now()
 		}
 		time.Sleep(dur)
 		effEndNano = d.now()
+
+		recCtx, recCancel := recoveryContext()
+		var startWG sync.WaitGroup
 		for _, n := range d.nodes {
-			if _, err := d.runner.Run(ctx, "docker", "start", n.Container); err != nil {
-				if opErr == nil {
-					opErr = err
+			node := n
+			startWG.Add(1)
+			go func() {
+				defer startWG.Done()
+				if _, err := d.runner.Run(recCtx, "docker", "start", node.Container); err != nil {
+					errMu.Lock()
+					if opErr == nil {
+						opErr = err
+					}
+					errMu.Unlock()
+				} else {
+					restartSidecar(recCtx, node)
+					d.pruneKilled(node.Container)
 				}
-			} else {
-				restartSidecar(n)
-				d.pruneKilled(n.Container)
-			}
+			}()
 		}
+		startWG.Wait()
+		recCancel()
 		details = "all nodes killed & restarted"
 	case "stop_start":
 		d.mu.Lock()
@@ -148,11 +180,13 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		}
 		time.Sleep(dur)
 		effEndNano = d.now()
-		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
+		recCtx, recCancel := recoveryContext()
+		_, startErr := d.runner.Run(recCtx, "docker", "start", target.Container)
 		if startErr == nil {
-			restartSidecar(target)
+			restartSidecar(recCtx, target)
 			d.pruneKilled(target.Container)
 		}
+		recCancel()
 		if opErr == nil {
 			opErr = startErr
 		}
@@ -166,10 +200,12 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		}
 		time.Sleep(dur)
 		effEndNano = d.now()
-		_, unpErr := d.runner.Run(ctx, "docker", "unpause", target.Container)
+		recCtx, recCancel := recoveryContext()
+		_, unpErr := d.runner.Run(recCtx, "docker", "unpause", target.Container)
 		if unpErr == nil {
 			d.prunePaused(target.Container)
 		}
+		recCancel()
 		if opErr == nil {
 			opErr = unpErr
 		}
@@ -183,7 +219,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 			effStartNano = d.now()
 			time.Sleep(dur)
 			effEndNano = d.now()
-			opErr = HealPartitionRules(ctx, d.runner, rules)
+			recCtx, recCancel := recoveryContext()
+			opErr = HealPartitionRules(recCtx, d.runner, rules)
+			recCancel()
 			if opErr == nil {
 				d.prunePartitionRules(rules)
 			}
@@ -205,7 +243,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		opErr = pErr
 		if opErr == nil {
 			time.Sleep(dur)
-			opErr = HealPartitionRules(ctx, d.runner, rules)
+			recCtx, recCancel := recoveryContext()
+			opErr = HealPartitionRules(recCtx, d.runner, rules)
+			recCancel()
 			if opErr == nil {
 				d.prunePartitionRules(rules)
 			}
@@ -228,7 +268,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		opErr = pErr
 		if opErr == nil {
 			time.Sleep(dur)
-			opErr = HealPartitionRules(ctx, d.runner, rules)
+			recCtx, recCancel := recoveryContext()
+			opErr = HealPartitionRules(recCtx, d.runner, rules)
+			recCancel()
 			if opErr == nil {
 				d.prunePartitionRules(rules)
 			}
@@ -282,11 +324,13 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 				}
 				time.Sleep(dur)
 				effEndNano = d.now()
-				_, startErr := d.runner.Run(ctx, "docker", "start", senderNode.Container)
+				recCtx, recCancel := recoveryContext()
+				_, startErr := d.runner.Run(recCtx, "docker", "start", senderNode.Container)
 				if startErr == nil {
-					restartSidecar(senderNode)
+					restartSidecar(recCtx, senderNode)
 					d.pruneKilled(senderNode.Container)
 				}
+				recCancel()
 				if opErr == nil {
 					opErr = startErr
 				}
@@ -302,7 +346,9 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		opErr = skewErr
 		if opErr == nil {
 			time.Sleep(dur)
-			opErr = ResetClockSkew(ctx, d.runner, pid)
+			recCtx, recCancel := recoveryContext()
+			opErr = ResetClockSkew(recCtx, d.runner, pid)
+			recCancel()
 			if opErr == nil {
 				d.pruneSkewPID(pid)
 			}

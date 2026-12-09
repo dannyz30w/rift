@@ -177,3 +177,36 @@ func TestHealAllOnCanceledContext(t *testing.T) {
 		t.Fatalf("expected iptables -D cleanup even under canceled caller ctx")
 	}
 }
+
+func TestKillAllRestartRecoversOnCanceledFaultCtx(t *testing.T) {
+	runner := &mockCmdRunner{}
+	store := &fakeClusterAdapter{nodes: testNodes()}
+	drv := NewDockerFaultDriver(runner, store, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+
+	ev, err := drv.ExecuteFault(ctx, config.FaultSpec{
+		Kind:        "kill_all_restart",
+		NodeIndex:   -1,
+		DurationSec: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("kill_all_restart failed when faultCtx canceled mid-sleep: %v", err)
+	}
+	if ev.Target != "all" {
+		t.Fatalf("expected Target=all, got %q", ev.Target)
+	}
+	starts := 0
+	for _, c := range runner.cmds {
+		if c.name == "docker" && len(c.args) == 2 && c.args[0] == "start" {
+			starts++
+		}
+	}
+	if starts != 3 {
+		t.Fatalf("expected 3 parallel docker start calls, got %d", starts)
+	}
+}
