@@ -48,12 +48,33 @@ func TestQdrantAdapterEndpointsAndErrorClassification(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points/scroll":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"result": map[string]any{
-					"points":           []map[string]any{{"id": 7, "payload": map[string]any{"rift_rev": 3}, "vector": []float32{1, 0}}},
-					"next_page_offset": nil,
-				},
-			})
+			var req struct {
+				Offset *uint64 `json:"offset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Offset == nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": map[string]any{
+						"points":           []map[string]any{{"id": 7, "payload": map[string]any{"rift_rev": 3}, "vector": []float32{1, 0}}},
+						"next_page_offset": nil,
+					},
+				})
+			} else if *req.Offset == 8 {
+				// Simulate second page recovered past short-page consistency filter.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": map[string]any{
+						"points":           []map[string]any{{"id": 9, "payload": map[string]any{"rift_rev": 1}, "vector": []float32{0, 1}}},
+						"next_page_offset": nil,
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": map[string]any{
+						"points":           []map[string]any{},
+						"next_page_offset": nil,
+					},
+				})
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/collections/test_col/points/delete":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("node shutting down"))
@@ -95,8 +116,15 @@ func TestQdrantAdapterEndpointsAndErrorClassification(t *testing.T) {
 	}
 
 	dump, err := c.Dump(ctx, "qdrant-node1")
-	if err != nil || len(dump) != 1 || dump[0].Rev != 3 {
+	if err != nil || len(dump) != 2 || dump[0].Rev != 3 || dump[1].ID != 9 {
 		t.Fatalf("Dump got (%+v, %v)", dump, err)
+	}
+
+	if err := c.UpsertBatch(ctx, []adapter.Point{
+		{ID: 10, Rev: 1, Vector: []float32{1, 0}},
+		{ID: 11, Rev: 1, Vector: []float32{0, 1}},
+	}, adapter.WriteOpts{Node: "qdrant-node1", Wait: true}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
 	}
 
 	// HTTP 503 on delete must be classified as indeterminate, never definite.

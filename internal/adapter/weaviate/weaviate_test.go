@@ -36,6 +36,10 @@ func TestWeaviateAdapterAndUUIDRoundTrip(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/objects":
 			postCreated = true
 			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/batch/objects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"result": map[string]any{"status": "SUCCESS"}},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/objects/Rift_w01/"+uuid:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":         uuid,
@@ -121,6 +125,10 @@ func TestWeaviateAdapterAndUUIDRoundTrip(t *testing.T) {
 	}
 	if seenReplicateBody["shard"] != "shardA" || seenReplicateBody["type"] != "MOVE" {
 		t.Fatalf("unexpected replicate body: %+v", seenReplicateBody)
+	}
+
+	if err := c.UpsertBatch(ctx, []adapter.Point{{ID: 43, Rev: 1, Vector: []float32{1, 0}}}, adapter.WriteOpts{Node: "node1", Consistency: "QUORUM"}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
 	}
 
 	// HTTP 500 on delete must be indeterminate.

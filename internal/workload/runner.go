@@ -274,13 +274,28 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	for k := uint64(1); k <= hotCount; k++ {
 		hotKeys = append(hotKeys, k)
 	}
+	touchedSet := make(map[uint64]struct{}, len(hotKeys))
+	for _, k := range hotKeys {
+		touchedSet[k] = struct{}{}
+	}
+	for _, op := range rec.Ops() {
+		if op.Key > 0 && (op.Kind == "upsert" || op.Kind == "delete") {
+			touchedSet[op.Key] = struct{}{}
+		}
+	}
+	inspectKeys := make([]uint64, 0, len(touchedSet))
+	for k := range touchedSet {
+		inspectKeys = append(inspectKeys, k)
+	}
+	sort.Slice(inspectKeys, func(i, j int) bool { return inspectKeys[i] < inspectKeys[j] })
+
 	for _, n := range nodes {
 		pts, derr := r.store.Dump(ctx, n.Name)
 		if derr == nil {
 			stored.NodeDumps[n.Name] = pts
 		}
 		if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
-			if lpts, lerr := li.DumpNodeLocal(ctx, n.Name, hotKeys); lerr == nil {
+			if lpts, lerr := li.DumpNodeLocal(ctx, n.Name, inspectKeys); lerr == nil {
 				stored.LocalSamples[n.Name] = lpts
 			}
 		}
@@ -351,6 +366,30 @@ func (r *Runner) preloadColdKeys(
 	initialRevs map[uint64]uint64,
 	revCounters []atomic.Uint64,
 ) error {
+	if bu, ok := r.store.(adapter.BatchUpserter); ok {
+		const chunk = 200
+		pts := make([]adapter.Point, 0, chunk)
+		nodeIdx := 0
+		for k := startKey; k <= endKey; k++ {
+			initialRevs[k] = 1
+			revCounters[k].Store(1)
+			pts = append(pts, adapter.Point{
+				ID:     k,
+				Rev:    1,
+				Vector: vecGen.VectorFor(k, 1),
+			})
+			if len(pts) == chunk || k == endKey {
+				nodeName := nodes[nodeIdx%len(nodes)].Name
+				nodeIdx++
+				if err := bu.UpsertBatch(ctx, pts, r.writeOpts(nodeName)); err != nil {
+					return err
+				}
+				pts = pts[:0]
+			}
+		}
+		return nil
+	}
+
 	workers := 8
 	if int(endKey-startKey+1) < workers {
 		workers = int(endKey - startKey + 1)

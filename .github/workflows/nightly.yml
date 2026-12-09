@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 14
       matrix:
         include:
           - id: q-01
@@ -70,6 +70,10 @@ jobs:
             file: experiments/x-01-baseline-recall.yaml
             compose: deploy/qdrant.yml
             ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: x-01-w
+            file: experiments/x-01-weaviate-baseline.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
           - id: x-02
             file: experiments/x-02-bad-network-recall.yaml
             compose: deploy/qdrant.yml

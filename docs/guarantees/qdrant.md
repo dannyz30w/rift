@@ -1,6 +1,6 @@
 # Qdrant Distributed Consistency & Replication Guarantees
 
-> **Status:** Draft — awaiting human sign-off (Milestone 0).
+> **Status:** Signed off by Danny Zheng (2026-12-08) — Milestone 0 approved.
 > **Pinned target version:** `qdrant/qdrant:v1.20.3` (Blueprint baseline `v1.20.2`; updated to latest `v1.20.x` patch verified 2026-12-08).
 > **Hard Rule #8:** Never edit this file without asking the human first.
 

@@ -112,3 +112,8 @@ type ClusterController interface {
 type LocalReplicaInspector interface {
 	DumpNodeLocal(ctx context.Context, node string, keys []uint64) ([]Point, error)
 }
+
+// BatchUpserter is an optional interface for fast bulk point preloading.
+type BatchUpserter interface {
+	UpsertBatch(ctx context.Context, pts []Point, w WriteOpts) error
+}

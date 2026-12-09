@@ -1,6 +1,6 @@
 # Weaviate Distributed Consistency & Replication Guarantees
 
-> **Status:** Draft — awaiting human sign-off (Milestone 0).
+> **Status:** Signed off by Danny Zheng (2026-12-08) — Milestone 0 approved.
 > **Pinned target version:** `cr.weaviate.io/semitechnologies/weaviate:1.41.2` (Blueprint baseline `1.40.4`; updated to latest `v1.41.x` patch released 2026-12-08).
 > **Hard Rule #8:** Never edit this file without asking the human first.
 

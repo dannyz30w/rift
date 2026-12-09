@@ -47,7 +47,7 @@ func New(nodes []adapter.Node) *Client {
 		nodes:   nodes,
 		nodeMap: nm,
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				DisableKeepAlives: false,
 				MaxIdleConns:      64,
@@ -175,6 +175,47 @@ func (c *Client) Upsert(ctx context.Context, p adapter.Point, w adapter.WriteOpt
 	return c.doJSON(ctx, http.MethodPut, endpoint, body, nil)
 }
 
+// UpsertBatch uploads points in chunks of 200 using Qdrant's batch points endpoint.
+func (c *Client) UpsertBatch(ctx context.Context, pts []adapter.Point, w adapter.WriteOpts) error {
+	if len(pts) == 0 {
+		return nil
+	}
+	q := url.Values{}
+	q.Set("wait", strconv.FormatBool(w.Wait))
+	if w.Ordering != "" {
+		q.Set("ordering", strings.ToLower(w.Ordering))
+	}
+	endpoint := fmt.Sprintf("%s/collections/%s/points?%s",
+		c.nodeAddr(w.Node), url.PathEscape(c.collectionName), q.Encode())
+
+	const chunkSize = 200
+	for start := 0; start < len(pts); start += chunkSize {
+		end := start + chunkSize
+		if end > len(pts) {
+			end = len(pts)
+		}
+		batch := make([]map[string]any, 0, end-start)
+		for _, p := range pts[start:end] {
+			if p.ID == 0 || len(p.Vector) == 0 {
+				return adapter.DefiniteError(fmt.Errorf("invalid point id=%d", p.ID))
+			}
+			batch = append(batch, map[string]any{
+				"id":     p.ID,
+				"vector": p.Vector,
+				"payload": map[string]any{
+					"rift_key": p.ID,
+					"rift_rev": p.Rev,
+				},
+			})
+		}
+		body := map[string]any{"points": batch}
+		if err := c.doJSON(ctx, http.MethodPut, endpoint, body, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Client) Delete(ctx context.Context, id uint64, w adapter.WriteOpts) error {
 	if id == 0 {
 		return adapter.DefiniteError(fmt.Errorf("invalid delete id=0"))
@@ -258,7 +299,7 @@ func (c *Client) Search(ctx context.Context, qVec []float32, k int, s adapter.Se
 }
 
 func (c *Client) Dump(ctx context.Context, node string) ([]adapter.Point, error) {
-	return c.scrollAll(ctx, node, "all")
+	return c.scrollAll(ctx, node, "majority")
 }
 
 func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) ([]adapter.Point, error) {
@@ -266,27 +307,36 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 		return nil, nil
 	}
 	endpoint := fmt.Sprintf("%s/collections/%s/points?consistency=1", c.nodeAddr(node), url.PathEscape(c.collectionName))
-	body := map[string]any{
-		"ids":          keys,
-		"with_payload": true,
-		"with_vector":  false,
-	}
-	var resp struct {
-		Result []qdrantPoint `json:"result"`
-	}
-	if err := c.doJSON(ctx, http.MethodPost, endpoint, body, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]adapter.Point, 0, len(resp.Result))
-	for _, rp := range resp.Result {
-		out = append(out, rp.toPoint())
+	const chunkSize = 500
+	out := make([]adapter.Point, 0, len(keys))
+	for start := 0; start < len(keys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		body := map[string]any{
+			"ids":          keys[start:end],
+			"with_payload": true,
+			"with_vector":  false,
+		}
+		var resp struct {
+			Result []qdrantPoint `json:"result"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, endpoint, body, &resp); err != nil {
+			return nil, err
+		}
+		for _, rp := range resp.Result {
+			out = append(out, rp.toPoint())
+		}
 	}
 	return out, nil
 }
 
 func (c *Client) scrollAll(ctx context.Context, node, consistency string) ([]adapter.Point, error) {
 	var all []adapter.Point
+	seen := make(map[uint64]bool)
 	var nextOffset any
+	var maxSeenID uint64
 
 	for {
 		q := url.Values{}
@@ -312,13 +362,31 @@ func (c *Client) scrollAll(ctx context.Context, node, consistency string) ([]ada
 		if err := c.doJSON(ctx, http.MethodPost, endpoint, body, &resp); err != nil {
 			return nil, err
 		}
-		for _, rp := range resp.Result.Points {
-			all = append(all, rp.toPoint())
-		}
-		if resp.Result.NextPageOffset == nil {
+		if len(resp.Result.Points) == 0 {
 			break
 		}
-		nextOffset = resp.Result.NextPageOffset
+		added := 0
+		for _, rp := range resp.Result.Points {
+			pt := rp.toPoint()
+			if !seen[pt.ID] {
+				seen[pt.ID] = true
+				all = append(all, pt)
+				added++
+			}
+			if pt.ID > maxSeenID {
+				maxSeenID = pt.ID
+			}
+		}
+		if resp.Result.NextPageOffset != nil {
+			nextOffset = resp.Result.NextPageOffset
+			continue
+		}
+		// Qdrant may return NextPageOffset == nil on a short page if consistency filtering
+		// trimmed entries; probe once past maxSeenID+1 and only stop when 0 points return.
+		if added == 0 {
+			break
+		}
+		nextOffset = maxSeenID + 1
 	}
 	return all, nil
 }

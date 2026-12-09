@@ -47,7 +47,7 @@ func New(nodes []adapter.Node) *Client {
 		nodes:   nodes,
 		nodeMap: nm,
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				DisableKeepAlives: false,
 				MaxIdleConns:      64,
@@ -211,6 +211,66 @@ func (c *Client) Upsert(ctx context.Context, p adapter.Point, w adapter.WriteOpt
 	return err
 }
 
+// UpsertBatch uploads points in chunks of 200 via POST /v1/batch/objects.
+func (c *Client) UpsertBatch(ctx context.Context, pts []adapter.Point, w adapter.WriteOpts) error {
+	if len(pts) == 0 {
+		return nil
+	}
+	q := url.Values{}
+	if w.Consistency != "" {
+		q.Set("consistency_level", strings.ToUpper(w.Consistency))
+	}
+	qs := ""
+	if len(q) > 0 {
+		qs = "?" + q.Encode()
+	}
+	batchURL := fmt.Sprintf("%s/v1/batch/objects%s", c.nodeAddr(w.Node), qs)
+
+	const chunkSize = 200
+	for start := 0; start < len(pts); start += chunkSize {
+		end := start + chunkSize
+		if end > len(pts) {
+			end = len(pts)
+		}
+		objs := make([]map[string]any, 0, end-start)
+		for _, p := range pts[start:end] {
+			if p.ID == 0 || len(p.Vector) == 0 {
+				return adapter.DefiniteError(fmt.Errorf("invalid point id=%d", p.ID))
+			}
+			objs = append(objs, map[string]any{
+				"class": c.className,
+				"id":    KeyToUUID(p.ID),
+				"properties": map[string]any{
+					"rift_key": int64(p.ID),
+					"rift_rev": int64(p.Rev),
+				},
+				"vector": p.Vector,
+			})
+		}
+		body := map[string]any{"objects": objs}
+		var results []struct {
+			Result struct {
+				Status string `json:"status"`
+				Errors *struct {
+					Error []struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"errors"`
+			} `json:"result"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, batchURL, body, &results); err != nil {
+			return err
+		}
+		for _, res := range results {
+			if res.Result.Errors != nil && len(res.Result.Errors.Error) > 0 {
+				return fmt.Errorf("batch object error: %s", res.Result.Errors.Error[0].Message)
+			}
+		}
+	}
+	return nil
+}
+
+// Delete removes an object by deterministic UUID.
 func (c *Client) Delete(ctx context.Context, id uint64, w adapter.WriteOpts) error {
 	if id == 0 {
 		return adapter.DefiniteError(fmt.Errorf("invalid delete id=0"))
