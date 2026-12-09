@@ -1,0 +1,101 @@
+name: RIFT CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-and-selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r analysis/requirements.txt
+
+      - name: Build Go harness
+        run: go build ./...
+
+      - name: Run Go unit tests
+        run: go test -race -v ./...
+
+      - name: Run Checker Self-Test
+        run: go test -v ./internal/checker/... -run SelfTest
+
+      - name: Run Python analysis unit tests
+        run: python -m pytest -v analysis/
+
+      - name: Run ToyRep clean end-to-end smoke & report
+        run: |
+          go run ./cmd/rift run experiments/toyrep-clean.yaml --seed 42 --out results
+          RUN_DIR=$(ls -d results/toy-01-* | head -n 1)
+          python analysis/report.py "$RUN_DIR"
+          python analysis/report.py --index results
+
+      - name: Upload unit smoke report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toyrep-smoke-report
+          path: results/
+
+  qdrant-smoke:
+    needs: unit-and-selftest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r analysis/requirements.txt
+
+      - name: Start 3-node Qdrant cluster
+        run: |
+          docker compose -f deploy/qdrant.yml up -d --build
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:6333/readyz && curl -sf http://127.0.0.1:6343/readyz && curl -sf http://127.0.0.1:6353/readyz; then
+              echo "Qdrant 3-node cluster ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f deploy/qdrant.yml logs
+          exit 1
+
+      - name: Verify peer-only partition spares host client traffic
+        run: bash deploy/verify_partition.sh
+
+      - name: Run Q-01 crash durability smoke (1k points, 1 seed)
+        run: |
+          go run ./cmd/rift run experiments/q-01-crash-durability.yaml --points 1000 --seed 1 --out results
+          RUN_DIR=$(ls -d results/q-01-* | head -n 1)
+          python analysis/report.py "$RUN_DIR"
+          python analysis/report.py --index results
+
+      - name: Tear down and prune Docker images
+        if: always()
+        run: |
+          docker compose -f deploy/qdrant.yml down -v --remove-orphans || true
+          docker system prune -af --volumes || true
+
+      - name: Upload Qdrant smoke report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qdrant-smoke-report
+          path: results/

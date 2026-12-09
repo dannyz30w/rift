@@ -1,0 +1,133 @@
+name: RIFT Nightly Matrix
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Number of seeds per experiment"
+        required: false
+        default: "20"
+      points:
+        description: "Dataset size (e.g. 10000 or 100000)"
+        required: false
+        default: "10000"
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    fail-fast: false
+    strategy:
+      max-parallel: 4
+      matrix:
+        include:
+          - id: q-01
+            file: experiments/q-01-crash-durability.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-02
+            file: experiments/q-02-partition-converge.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-03
+            file: experiments/q-03-leader-kill-strong.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-04
+            file: experiments/q-04-shard-move-kill.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-05
+            file: experiments/q-05-pause-majority-read.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-06
+            file: experiments/q-06-delete-crash-restart.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: w-01
+            file: experiments/w-01-quorum-partition-linearizability.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: w-02
+            file: experiments/w-02-all-writes-kill.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: w-03
+            file: experiments/w-03-delete-on-conflict.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: w-04
+            file: experiments/w-04-no-auto-resolution.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: w-05
+            file: experiments/w-05-replica-move-load.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: x-01
+            file: experiments/x-01-baseline-recall.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: x-02
+            file: experiments/x-02-bad-network-recall.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r analysis/requirements.txt
+
+      - name: Boot 3-node cluster
+        run: |
+          docker compose -f "${{ matrix.compose }}" up -d --build
+          for i in $(seq 1 45); do
+            ok=1
+            for u in ${{ matrix.ready_urls }}; do
+              if ! curl -sf "$u" >/dev/null; then
+                ok=0
+                break
+              fi
+            done
+            if [ "$ok" -eq 1 ]; then
+              echo "Cluster ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f "${{ matrix.compose }}" logs
+          exit 1
+
+      - name: Run experiment matrix entry
+        run: |
+          SEEDS="${{ github.event.inputs.seeds || '20' }}"
+          POINTS="${{ github.event.inputs.points || '10000' }}"
+          go run ./cmd/rift run "${{ matrix.file }}" --seeds "$SEEDS" --points "$POINTS" --out results
+          for d in results/*/; do
+            [ -f "${d}run.json" ] && python analysis/report.py "$d"
+          done
+          python analysis/report.py --index results
+          python analysis/report.py --summary results
+
+      - name: Teardown and prune Docker images
+        if: always()
+        run: |
+          docker compose -f "${{ matrix.compose }}" down -v --remove-orphans || true
+          docker system prune -af --volumes || true
+
+      - name: Upload results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.id }}
+          path: results/

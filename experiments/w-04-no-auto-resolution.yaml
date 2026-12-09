@@ -1,0 +1,49 @@
+id: W-04
+name: Weaviate NoAutomatedResolution resurrection rate measurement
+target: weaviate
+compose_file: deploy/weaviate.yml
+claims:
+  - W5
+  - W6
+collection:
+  name: RiftW04
+  dim: 128
+  distance: cosine
+  replication_factor: 3
+  deletion_strategy: NoAutomatedResolution
+  async_replication: true
+write_opts:
+  consistency: ONE
+read_opts:
+  consistency: ONE
+search_opts:
+  consistency: ONE
+workload:
+  points: 10000
+  dim: 128
+  hot_set_size: 50
+  clients: 10
+  upsert_pct: 25
+  delete_pct: 35
+  get_pct: 25
+  search_pct: 15
+  query_count: 200
+  top_k: 10
+  warmup_sec: 5
+  fault_sec: 15
+  quiesce_sec: 35
+  final_read_sec: 3
+faults:
+  - kind: partition
+    at_sec: 3
+    duration_sec: 8
+    node_index: 0
+checks:
+  porcupine: false
+  durability: false
+  delete_durability: true
+  resurrection_allowed: true
+  staleness_allowed: true
+  convergence: false
+  recall: true
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]

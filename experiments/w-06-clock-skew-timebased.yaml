@@ -1,0 +1,50 @@
+id: W-06
+name: Weaviate TimeBasedResolution under epochd wall-clock skew (Linux x86-64 CI)
+target: weaviate
+compose_file: deploy/weaviate.yml
+claims:
+  - W5
+  - W6
+collection:
+  name: RiftW06
+  dim: 128
+  distance: cosine
+  replication_factor: 3
+  deletion_strategy: TimeBasedResolution
+  async_replication: true
+write_opts:
+  consistency: QUORUM
+read_opts:
+  consistency: QUORUM
+search_opts:
+  consistency: QUORUM
+workload:
+  points: 10000
+  dim: 128
+  hot_set_size: 50
+  clients: 10
+  upsert_pct: 35
+  delete_pct: 25
+  get_pct: 25
+  search_pct: 15
+  query_count: 200
+  top_k: 10
+  warmup_sec: 5
+  fault_sec: 15
+  quiesce_sec: 35
+  final_read_sec: 3
+faults:
+  - kind: clock_skew
+    at_sec: 3
+    duration_sec: 10
+    node_index: 1
+    skew_ms: 5000
+checks:
+  porcupine: false
+  durability: false
+  delete_durability: true
+  resurrection_allowed: true
+  staleness_allowed: true
+  convergence: true
+  recall: true
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]

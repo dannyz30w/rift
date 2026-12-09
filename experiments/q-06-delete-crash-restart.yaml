@@ -1,0 +1,49 @@
+id: Q-06
+name: Qdrant delete durability across crash and restart
+target: qdrant
+compose_file: deploy/qdrant.yml
+claims:
+  - Q2
+  - Q6
+  - Q7
+collection:
+  name: rift_q06
+  dim: 128
+  distance: cosine
+  replication_factor: 3
+  shard_number: 1
+  write_consistency_factor: 3
+write_opts:
+  wait: true
+  ordering: weak
+read_opts:
+  consistency: majority
+search_opts:
+  consistency: majority
+workload:
+  points: 10000
+  dim: 128
+  hot_set_size: 50
+  clients: 8
+  upsert_pct: 25
+  delete_pct: 35
+  get_pct: 25
+  search_pct: 15
+  query_count: 200
+  top_k: 10
+  warmup_sec: 5
+  fault_sec: 12
+  quiesce_sec: 15
+  final_read_sec: 3
+faults:
+  - kind: kill_restart
+    at_sec: 6
+    duration_sec: 4
+    node_index: 2
+checks:
+  porcupine: false
+  durability: true
+  delete_durability: true
+  convergence: true
+  recall: true
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]

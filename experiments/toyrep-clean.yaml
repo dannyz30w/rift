@@ -1,0 +1,45 @@
+id: TOY-01
+name: Clean in-process ToyRep baseline
+target: toyrep
+claims:
+  - W3
+  - W5
+  - W6
+collection:
+  name: rift_toyrep
+  dim: 128
+  distance: cosine
+  replication_factor: 3
+  shard_number: 1
+  write_consistency_factor: 3
+  deletion_strategy: DeleteOnConflict
+write_opts:
+  wait: true
+  consistency: QUORUM
+read_opts:
+  consistency: QUORUM
+search_opts:
+  consistency: QUORUM
+workload:
+  points: 200
+  dim: 128
+  hot_set_size: 20
+  clients: 6
+  upsert_pct: 40
+  delete_pct: 10
+  get_pct: 30
+  search_pct: 20
+  query_count: 50
+  top_k: 10
+  warmup_sec: 1
+  fault_sec: 1
+  quiesce_sec: 1
+  final_read_sec: 1
+  op_interval_ms: 10
+checks:
+  porcupine: true
+  durability: true
+  delete_durability: true
+  convergence: true
+  recall: true
+seeds: [1, 2, 3, 4, 5]

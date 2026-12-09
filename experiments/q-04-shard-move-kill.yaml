@@ -1,0 +1,49 @@
+id: Q-04
+name: Qdrant shard move under load with sender killed mid-transfer
+target: qdrant
+compose_file: deploy/qdrant.yml
+claims:
+  - Q2
+  - Q6
+  - Q7
+collection:
+  name: rift_q04
+  dim: 128
+  distance: cosine
+  replication_factor: 2
+  shard_number: 2
+  write_consistency_factor: 2
+write_opts:
+  wait: true
+  ordering: medium
+read_opts:
+  consistency: majority
+search_opts:
+  consistency: majority
+workload:
+  points: 10000
+  dim: 128
+  hot_set_size: 50
+  clients: 10
+  upsert_pct: 40
+  delete_pct: 10
+  get_pct: 30
+  search_pct: 20
+  query_count: 200
+  top_k: 10
+  warmup_sec: 5
+  fault_sec: 15
+  quiesce_sec: 20
+  final_read_sec: 3
+faults:
+  - kind: move_and_kill_sender
+    at_sec: 4
+    duration_sec: 5
+    node_index: 0
+checks:
+  porcupine: false
+  durability: true
+  delete_durability: true
+  convergence: true
+  recall: true
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
