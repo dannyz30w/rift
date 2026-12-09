@@ -1,0 +1,20 @@
+# Go binaries
+/rift
+/rift.exe
+*.exe
+*.test
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Run outputs (keep results/.gitkeep)
+results/*
+!results/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
