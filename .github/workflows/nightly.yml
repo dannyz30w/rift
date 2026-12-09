@@ -17,8 +17,8 @@ on:
 jobs:
   matrix:
     runs-on: ubuntu-latest
-    fail-fast: false
     strategy:
+      fail-fast: false
       max-parallel: 4
       matrix:
         include:
