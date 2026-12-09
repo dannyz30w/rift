@@ -16,6 +16,7 @@
     .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; text-transform: uppercase; }
     .badge-clean { background: rgba(34,197,94,0.18); color: var(--ok); }
     .badge-candidate-violation { background: rgba(239,68,68,0.2); color: var(--bad); }
+    .badge-harness-error { background: rgba(245,158,11,0.2); color: var(--warn); }
     table { width: 100%; border-collapse: collapse; margin-top: 8px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; font-size: 14px; }
     th { color: var(--muted); font-weight: 600; }
@@ -87,7 +88,7 @@
   {% endif %}
 
   <div class="card">
-    <h2>Exact-kNN Recall Oracle (NumPy over S)</h2>
+    <h2>Exact-kNN Recall Oracle over S</h2>
     <table>
       <thead><tr><th>Phase</th><th>Queries</th><th>Mean Recall@{{ top_k }}</th><th>P50 Recall</th><th>Approx. Misses</th><th>Stale Index Hits</th><th>Search P95 (ms)</th></tr></thead>
       <tbody>
@@ -133,6 +134,7 @@
       <div><img src="charts/latency.png" alt="Operation Latency Chart"></div>
       <div><img src="charts/recall.png" alt="Recall@k Chart"></div>
     </div>
+    <div style="margin-top:16px;"><img src="charts/timeline.png" alt="Fault-Shaded Latency Timeline"></div>
   </div>
 
   <div class="card">

@@ -25,7 +25,7 @@ _ANALYSIS_DIR = Path(__file__).resolve().parent
 if str(_ANALYSIS_DIR) not in sys.path:
     sys.path.insert(0, str(_ANALYSIS_DIR))
 
-from recall import evaluate_recall, write_recall_csv
+from recall import evaluate_recall, load_recall_csv, write_recall_csv
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -77,6 +77,9 @@ def _render_charts(
     charts_dir: Path,
     latency_stats: dict[str, dict[str, Any]],
     recall_summary: dict[str, dict[str, Any]],
+    ops: list[dict[str, Any]],
+    fault_schedule: list[dict[str, Any]],
+    convergence_probes: list[dict[str, Any]],
 ) -> None:
     charts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -110,19 +113,84 @@ def _render_charts(
     fig.savefig(charts_dir / "recall.png", dpi=120)
     plt.close(fig)
 
+    # Shared-MonotonicClock Fault-Shaded Timeline chart
+    fig, ax = plt.subplots(figsize=(10.5, 3.6))
+    if ops:
+        t_ok: list[float] = []
+        lat_ok: list[float] = []
+        t_err: list[float] = []
+        lat_err: list[float] = []
+        for op in ops:
+            if op.get("phase") == "preload":
+                continue
+            call_ns = float(op.get("call") or 0.0)
+            ret_ns = float(op.get("return") or call_ns)
+            t_s = call_ns / 1e9
+            lat_ms = max(0.0, (ret_ns - call_ns) / 1e6)
+            if op.get("err_class") == "ok":
+                t_ok.append(t_s)
+                lat_ok.append(lat_ms)
+            else:
+                t_err.append(t_s)
+                lat_err.append(lat_ms)
+        if t_ok:
+            ax.scatter(t_ok, lat_ok, s=6, alpha=0.55, color="#38bdf8", label="ok op latency (ms)")
+        if t_err:
+            ax.scatter(t_err, lat_err, s=16, alpha=0.85, color="#ef4444", marker="x", label="error/indeterminate op")
+
+    # Overlay fault windows if they share the MonotonicClock base (seconds scale comparable to ops).
+    max_op_ns = max((float(op.get("return") or 0.0) for op in ops), default=0.0)
+    for idx, f in enumerate(fault_schedule or []):
+        s_ns = float(f.get("start_nano") or 0.0)
+        e_ns = float(f.get("end_nano") or 0.0)
+        if e_ns > s_ns and s_ns >= 0 and (max_op_ns == 0 or s_ns <= max_op_ns * 2.0):
+            ax.axvspan(s_ns / 1e9, e_ns / 1e9, color="#f59e0b", alpha=0.22,
+                       label="fault window" if idx == 0 else None)
+
+    for idx, p in enumerate(convergence_probes or []):
+        ts_ns = float(p.get("timestamp_nano") or 0.0)
+        if ts_ns > 0 and not p.get("agreed", True):
+            ax.axvline(ts_ns / 1e9, color="#a855f7", linestyle="--", linewidth=0.9, alpha=0.7,
+                       label="replica disagreement probe" if idx == 0 else None)
+
+    ax.set_xlabel("Monotonic Time (s)")
+    ax.set_ylabel("Latency (ms)")
+    ax.set_title("Operation Latency, Errors & Fault Schedule Timeline")
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(charts_dir / "timeline.png", dpi=120)
+    plt.close(fig)
+
 
 def generate_run_report(run_dir: Path) -> Path:
     meta = _load_json(run_dir / "run.json")
     verdicts = _load_json(run_dir / "verdicts.json")
-    stored = _load_json(run_dir / "stored_state.json")
     served = _load_json(run_dir / "served_queries.json")
     ops = _load_history(run_dir / "history.jsonl")
 
-    recall_summary, csv_rows = evaluate_recall(stored, served)
-    write_recall_csv(run_dir / "recall.csv", csv_rows)
+    recall_csv = run_dir / "recall.csv"
+    stored_probes: list[dict[str, Any]] = []
+    if recall_csv.exists():
+        recall_summary = load_recall_csv(recall_csv)
+        stored_path = run_dir / "stored_state.json"
+        if stored_path.exists():
+            stored = _load_json(stored_path)
+            stored_probes = stored.get("convergence_probes") or []
+    else:
+        stored = _load_json(run_dir / "stored_state.json")
+        stored_probes = stored.get("convergence_probes") or []
+        recall_summary, csv_rows = evaluate_recall(stored, served)
+        write_recall_csv(recall_csv, csv_rows)
 
     latency_stats = compute_latency_stats(ops)
-    _render_charts(run_dir / "charts", latency_stats, recall_summary)
+    _render_charts(
+        run_dir / "charts",
+        latency_stats,
+        recall_summary,
+        ops,
+        meta.get("fault_schedule") or [],
+        stored_probes,
+    )
 
     porcupine_files = sorted(p.name for p in run_dir.glob("porcupine_key_*.html"))
 
@@ -163,9 +231,10 @@ def generate_index(results_dir: Path) -> Path:
             "recall_quiesce": verdicts.get("metrics", {}).get("exact_recall_quiesce", 1.0),
         })
 
+    summary = summarize_experiments(results_dir)
     env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), autoescape=True)
     tmpl = env.get_template("index.html.j2")
-    html = tmpl.render(runs=runs)
+    html = tmpl.render(runs=runs, summary=summary)
     out = results_dir / "index.html"
     out.write_text(html, encoding="utf-8")
     return out
@@ -189,12 +258,19 @@ def summarize_experiments(results_dir: Path) -> dict[str, dict[str, Any]]:
         conv_delays = sum(1 for it in items if it.get("buckets", {}).get("convergence-delay", {}).get("count", 0) > 0)
         index_lags = sum(1 for it in items if it.get("buckets", {}).get("index-lag", {}).get("count", 0) > 0)
         staleness = sum(1 for it in items if it.get("buckets", {}).get("documented-staleness", {}).get("count", 0) > 0)
+        recalls = [float(it.get("metrics", {}).get("exact_recall_quiesce", 1.0)) for it in items]
+        conv_ms = [int(it.get("metrics", {}).get("convergence_time_ms", 0)) for it in items if int(it.get("metrics", {}).get("convergence_time_ms", 0)) > 0]
         summary[exp_id] = {
             "runs": n,
             "candidate_violation_runs": f"{viol_runs}/{n} ({(100.0 * viol_runs / n):.1f}%)",
             "convergence_delay_runs": f"{conv_delays}/{n} ({(100.0 * conv_delays / n):.1f}%)",
             "index_lag_runs": f"{index_lags}/{n} ({(100.0 * index_lags / n):.1f}%)",
             "documented_staleness_runs": f"{staleness}/{n} ({(100.0 * staleness / n):.1f}%)",
+            "min_recall": round(float(np.min(recalls)) if recalls else 1.0, 4),
+            "median_recall": round(float(np.median(recalls)) if recalls else 1.0, 4),
+            "max_recall": round(float(np.max(recalls)) if recalls else 1.0, 4),
+            "convergence_p50_ms": round(float(np.median(conv_ms)) if conv_ms else 0.0, 1),
+            "convergence_max_ms": int(np.max(conv_ms)) if conv_ms else 0,
         }
     return summary
 

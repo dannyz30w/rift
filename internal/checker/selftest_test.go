@@ -178,4 +178,36 @@ func TestSelfTest(t *testing.T) {
 			t.Fatalf("expected 0 candidate violations for transient index-lag, got %+v", v.Anomalies)
 		}
 	})
+
+	t.Run("IllegalAckDuringFault", func(t *testing.T) {
+		exp := baseToyRepExperiment("ST-ILLEGAL-ACK", "Illegal ALL Write Ack During Fault", []string{"W2", "Q2"})
+		exp.WriteOpts.Consistency = "ALL"
+		exp.Checks.Porcupine = false
+		exp.Workload.FaultSec = 2
+		exp.Faults = []config.FaultSpec{{Kind: "partition", AtSec: 0, DurationSec: 2, NodeIndex: 0}}
+		v, _ := runSelfTestCase(t, exp, toyrep.PlantedBugs{IllegalAckDuringFault: true})
+		if v.Buckets[BucketCandidateViolation].Count == 0 {
+			t.Fatalf("expected candidate-violation for IllegalAckDuringFault, got buckets=%+v", v.Buckets)
+		}
+	})
+
+	t.Run("GhostSearchHit", func(t *testing.T) {
+		exp := baseToyRepExperiment("ST-GHOST-HIT", "Ghost Deleted Key in Search Results", []string{"W5", "Q6"})
+		exp.Checks.Porcupine = false
+		exp.Workload.DeletePct = 40
+		exp.Workload.UpsertPct = 20
+		v, _ := runSelfTestCase(t, exp, toyrep.PlantedBugs{GhostSearchHit: true})
+		if v.Buckets[BucketCandidateViolation].Count == 0 {
+			t.Fatalf("expected candidate-violation for GhostSearchHit, got buckets=%+v", v.Buckets)
+		}
+	})
+
+	t.Run("TornVector", func(t *testing.T) {
+		exp := baseToyRepExperiment("ST-TORN-VEC", "Torn Vector vs Revision Integrity", []string{"Q2", "W2"})
+		exp.Checks.Porcupine = false
+		v, _ := runSelfTestCase(t, exp, toyrep.PlantedBugs{TornVector: true})
+		if v.Buckets[BucketCandidateViolation].Count == 0 {
+			t.Fatalf("expected candidate-violation for TornVector, got buckets=%+v", v.Buckets)
+		}
+	})
 }

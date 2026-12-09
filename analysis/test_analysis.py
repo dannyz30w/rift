@@ -119,6 +119,7 @@ def test_generate_run_report_and_index_and_summary(tmp_path: Path) -> None:
     assert "porcupine_key_1.html" in html
     assert (run_dir / "charts" / "latency.png").exists()
     assert (run_dir / "charts" / "recall.png").exists()
+    assert (run_dir / "charts" / "timeline.png").exists()
     assert (run_dir / "recall.csv").exists()
 
     with (run_dir / "recall.csv").open("r", encoding="utf-8") as f:
@@ -127,8 +128,53 @@ def test_generate_run_report_and_index_and_summary(tmp_path: Path) -> None:
 
     idx_path = generate_index(tmp_path)
     assert idx_path.exists()
-    assert "w01-run1/report.html" in idx_path.read_text(encoding="utf-8")
+    idx_html = idx_path.read_text(encoding="utf-8")
+    assert "w01-run1/report.html" in idx_html
+    assert "Multi-Seed Experiment Summary" in idx_html
 
     summ = summarize_experiments(tmp_path)
     assert summ["W-01"]["runs"] == 1
     assert summ["W-01"]["candidate_violation_runs"] == "0/1 (0.0%)"
+    assert summ["W-01"]["median_recall"] == 1.0
+
+
+def test_generate_run_report_reuses_go_recall_csv(tmp_path: Path) -> None:
+    run_dir = tmp_path / "go-csv-run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({
+        "run_id": "go-csv-run",
+        "experiment_id": "Q-01",
+        "name": "Qdrant Crash",
+        "target": "qdrant",
+        "seed": 1,
+        "db_version": "1.20.3",
+        "harness_version": "rift-0.1.0",
+        "started_at": "2026-12-09T00:00:00Z",
+        "finished_at": "2026-12-09T00:01:00Z",
+        "claims": ["Q2"],
+        "fault_schedule": [{"kind": "kill_restart", "target": "qdrant-node1", "start_nano": 500000000, "end_nano": 1500000000}],
+    }), encoding="utf-8")
+    (run_dir / "verdicts.json").write_text(json.dumps({
+        "run_id": "go-csv-run",
+        "experiment_id": "Q-01",
+        "target": "qdrant",
+        "seed": 1,
+        "claims": ["Q2"],
+        "status": "clean",
+        "candidate_violation_count": 0,
+        "buckets": {b: {"count": 0} for b in ["approximation", "index-lag", "documented-staleness", "convergence-delay", "candidate-violation"]},
+        "anomalies": [],
+        "metrics": {"total_ops": 1, "indeterminate_writes": 0, "convergence_time_ms": 0, "exact_recall_quiesce": 0.9},
+    }), encoding="utf-8")
+    (run_dir / "stored_state.json").write_text(json.dumps({"strong_dump": []}), encoding="utf-8")
+    (run_dir / "served_queries.json").write_text(json.dumps({"top_k": 10, "queries": [], "phases": {}}), encoding="utf-8")
+    (run_dir / "history.jsonl").write_text(json.dumps({"kind": "upsert", "call": 100000000, "return": 102000000, "err_class": "ok"}) + "\n", encoding="utf-8")
+    # Pre-existing Go-generated recall.csv should be reused without needing vectors in stored_state.json
+    (run_dir / "recall.csv").write_text(
+        "phase,query_index,exact_recall,hit_count,top_k,latency_ms\npost_quiesce,0,0.900000,10,10,1.250\n",
+        encoding="utf-8",
+    )
+    out = generate_run_report(run_dir)
+    assert out.exists()
+    assert "0.9000" in out.read_text(encoding="utf-8")
+    assert (run_dir / "charts" / "timeline.png").exists()

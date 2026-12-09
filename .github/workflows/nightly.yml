@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 14
+      max-parallel: 16
       matrix:
         include:
           - id: q-01
@@ -46,6 +46,10 @@ jobs:
             file: experiments/q-06-delete-crash-restart.yaml
             compose: deploy/qdrant.yml
             ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
+          - id: q-07
+            file: experiments/q-07-full-cluster-crash.yaml
+            compose: deploy/qdrant.yml
+            ready_urls: "http://127.0.0.1:6333/readyz http://127.0.0.1:6343/readyz http://127.0.0.1:6353/readyz"
           - id: w-01
             file: experiments/w-01-quorum-partition-linearizability.yaml
             compose: deploy/weaviate.yml
@@ -64,6 +68,10 @@ jobs:
             ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
           - id: w-05
             file: experiments/w-05-replica-move-load.yaml
+            compose: deploy/weaviate.yml
+            ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
+          - id: w-07
+            file: experiments/w-07-full-cluster-crash.yaml
             compose: deploy/weaviate.yml
             ready_urls: "http://127.0.0.1:8080/v1/.well-known/ready http://127.0.0.1:8081/v1/.well-known/ready http://127.0.0.1:8082/v1/.well-known/ready"
           - id: x-01

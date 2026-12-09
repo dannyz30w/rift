@@ -15,13 +15,16 @@ import (
 
 // PlantedBugs configures deliberate fault behaviors in ToyRep for checker self-testing.
 type PlantedBugs struct {
-	DropAckWrite     bool
-	ResurrectDelete  bool
-	StaleReadQuorum  bool
-	StaleReadOne     bool
-	DelayConvergence bool
-	SearchIndexLag   bool
-	ConvergenceDelay time.Duration // defaults to 5s when DelayConvergence is true
+	DropAckWrite          bool
+	ResurrectDelete       bool
+	StaleReadQuorum       bool
+	StaleReadOne          bool
+	DelayConvergence      bool
+	SearchIndexLag        bool
+	IllegalAckDuringFault bool
+	GhostSearchHit        bool
+	TornVector            bool
+	ConvergenceDelay      time.Duration // defaults to 5s when DelayConvergence is true
 }
 
 type storedEntry struct {
@@ -146,11 +149,11 @@ func (s *Store) Setup(_ context.Context, cfg adapter.CollectionConfig) error {
 }
 
 func (s *Store) Upsert(_ context.Context, p adapter.Point, w adapter.WriteOpts) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if p.ID == 0 || (s.cfg.Dim > 0 && len(p.Vector) != s.cfg.Dim) {
 		return adapter.DefiniteError(fmt.Errorf("invalid point id=%d dim=%d", p.ID, len(p.Vector)))
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	coord, ok := s.replicas[w.Node]
 	if !ok {
@@ -169,12 +172,22 @@ func (s *Store) Upsert(_ context.Context, p adapter.Point, w adapter.WriteOpts) 
 		for _, r := range reachable {
 			s.applyUpsertLocked(r, p, opSeq)
 		}
+		// Bug: IllegalAckDuringFault acknowledges an ALL/3 write even while nodes are down.
+		if s.bugs.IllegalAckDuringFault && reqAck >= len(s.nodes) && p.Rev > 1 {
+			return nil
+		}
 		return fmt.Errorf("write quorum unreachable: need %d have %d", reqAck, len(reachable))
 	}
 
 	// Bug: DropAckWrite silently drops a non-preload write while returning nil (ok).
 	if s.bugs.DropAckWrite && p.Rev > 1 && p.ID <= 10 {
 		return nil
+	}
+
+	// Bug: TornVector updates rift_rev while storing a mismatched vector.
+	if s.bugs.TornVector && p.Rev > 1 && p.ID <= 10 && len(p.Vector) > 0 {
+		p = clonePoint(p)
+		p.Vector[0] += 0.5
 	}
 
 	s.seq++
@@ -301,6 +314,13 @@ func (s *Store) Search(_ context.Context, q []float32, k int, sOpts adapter.Sear
 				source[id] = e.point
 			}
 		}
+		if s.bugs.GhostSearchHit && !sOpts.Exact {
+			for id, pt := range coord.deletedLog {
+				if _, alive := source[id]; !alive {
+					source[id] = pt
+				}
+			}
+		}
 	}
 
 	hits := make([]adapter.Hit, 0, len(source))
@@ -400,6 +420,14 @@ func (s *Store) IsolateNode(node string) {
 		} else {
 			r.partition[node] = true
 		}
+	}
+}
+
+func (s *Store) ClearPartitions() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.replicas {
+		r.partition = make(map[string]bool)
 	}
 }
 

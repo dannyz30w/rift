@@ -22,6 +22,7 @@ type Client struct {
 	nodeMap    map[string]adapter.Node
 	httpClient *http.Client
 	className  string
+	distance   string
 }
 
 // DefaultNodes returns the 3-node Compose topology from deploy/weaviate.yml.
@@ -49,7 +50,7 @@ func New(nodes []adapter.Node) *Client {
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
-				DisableKeepAlives: false,
+				DisableKeepAlives: true,
 				MaxIdleConns:      64,
 			},
 		},
@@ -144,6 +145,7 @@ func (c *Client) Setup(ctx context.Context, cfg adapter.CollectionConfig) error 
 	if strings.EqualFold(cfg.Distance, "dot") {
 		dist = "dot"
 	}
+	c.distance = dist
 
 	body := map[string]any{
 		"class":           className,
@@ -347,10 +349,14 @@ func (c *Client) Search(ctx context.Context, qVec []float32, k int, s adapter.Se
 				id = parsed
 			}
 		}
+		score := 1.0 - row.Additional.Distance
+		if c.distance == "dot" {
+			score = -row.Additional.Distance
+		}
 		hits = append(hits, adapter.Hit{
 			ID:    id,
 			Rev:   uint64(row.RiftRev),
-			Score: 1.0 - row.Additional.Distance,
+			Score: score,
 		})
 	}
 	return hits, nil
@@ -496,6 +502,93 @@ func (c *Client) MoveShardOrReplica(ctx context.Context, fromNode, toNode string
 	return c.doJSON(ctx, http.MethodPost, c.nodeAddr(fromNode)+"/v1/replication/replicate", body, nil)
 }
 
+// ShardHolders returns node names that currently hold a shard for the active class.
+func (c *Client) ShardHolders(ctx context.Context) ([]string, error) {
+	var nodesResp struct {
+		Nodes []struct {
+			Name   string `json:"name"`
+			Shards []struct {
+				Class string `json:"class"`
+			} `json:"shards"`
+		} `json:"nodes"`
+	}
+	var lastErr error
+	for _, n := range c.nodes {
+		if err := c.doJSON(ctx, http.MethodGet, n.Addr+"/v1/nodes?output=verbose", nil, &nodesResp); err == nil {
+			var holders []string
+			for _, nd := range nodesResp.Nodes {
+				for _, sh := range nd.Shards {
+					if strings.EqualFold(sh.Class, c.className) {
+						holders = append(holders, nd.Name)
+						break
+					}
+				}
+			}
+			return holders, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return nil, lastErr
+}
+
+// FindMovePair selects a Weaviate node holding the shard and a peer lacking it.
+func (c *Client) FindMovePair(ctx context.Context) (string, string, error) {
+	holders, err := c.ShardHolders(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if len(holders) == 0 {
+		return "", "", fmt.Errorf("no shard holders found for class %s", c.className)
+	}
+	holderSet := make(map[string]bool, len(holders))
+	for _, h := range holders {
+		holderSet[h] = true
+	}
+	for _, n := range c.nodes {
+		if !holderSet[n.Name] {
+			return holders[0], n.Name, nil
+		}
+	}
+	for _, n := range c.nodes {
+		if n.Name != holders[0] {
+			return holders[0], n.Name, nil
+		}
+	}
+	return "", "", fmt.Errorf("cannot find distinct move target from %s", holders[0])
+}
+
+// WaitForActiveTransfer polls Weaviate's replication endpoint for an active transfer.
+func (c *Client) WaitForActiveTransfer(ctx context.Context, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, n := range c.nodes {
+			var ops []struct {
+				Status struct {
+					State string `json:"state"`
+				} `json:"status"`
+			}
+			err := c.doJSON(ctx, http.MethodGet, n.Addr+"/v1/replication/replicate/list", nil, &ops)
+			if err == nil {
+				for _, op := range ops {
+					st := strings.ToUpper(op.Status.State)
+					if st == "HYDRATING" || st == "SYNCING" || st == "FINALIZING" {
+						return true, nil
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any, out any) error {
 	_, err := c.doJSONWithStatus(ctx, method, rawURL, reqBody, out)
 	return err
@@ -527,11 +620,8 @@ func (c *Client) doJSONWithStatus(ctx context.Context, method, rawURL string, re
 	if err != nil {
 		return resp.StatusCode, err
 	}
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-		return resp.StatusCode, adapter.DefiniteError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))))
-	}
 	if resp.StatusCode >= 400 {
-		return resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, adapter.ClassifyHTTPError(resp.StatusCode, raw)
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

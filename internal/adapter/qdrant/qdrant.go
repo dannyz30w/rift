@@ -49,7 +49,7 @@ func New(nodes []adapter.Node) *Client {
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
-				DisableKeepAlives: false,
+				DisableKeepAlives: true,
 				MaxIdleConns:      64,
 			},
 		},
@@ -470,6 +470,91 @@ func (c *Client) MoveShardOrReplica(ctx context.Context, fromNode, toNode string
 		body, nil)
 }
 
+// ShardHolders returns the configured nodes that currently host at least one local shard.
+func (c *Client) ShardHolders(ctx context.Context) ([]string, error) {
+	var holders []string
+	var lastErr error
+	for _, n := range c.nodes {
+		var colResp struct {
+			Result struct {
+				LocalShards []struct {
+					ShardID uint64 `json:"shard_id"`
+				} `json:"local_shards"`
+			} `json:"result"`
+		}
+		err := c.doJSON(ctx, http.MethodGet,
+			fmt.Sprintf("%s/collections/%s/cluster", n.Addr, url.PathEscape(c.collectionName)),
+			nil, &colResp)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(colResp.Result.LocalShards) > 0 {
+			holders = append(holders, n.Name)
+		}
+	}
+	if len(holders) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	return holders, nil
+}
+
+// FindMovePair selects a node currently holding a shard and a reachable peer without it.
+func (c *Client) FindMovePair(ctx context.Context) (string, string, error) {
+	holders, err := c.ShardHolders(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if len(holders) == 0 {
+		return "", "", fmt.Errorf("no shard holders found for %s", c.collectionName)
+	}
+	holderSet := make(map[string]bool, len(holders))
+	for _, h := range holders {
+		holderSet[h] = true
+	}
+	for _, n := range c.nodes {
+		if !holderSet[n.Name] {
+			return holders[0], n.Name, nil
+		}
+	}
+	if len(c.nodes) > 1 {
+		for _, n := range c.nodes {
+			if n.Name != holders[0] {
+				return holders[0], n.Name, nil
+			}
+		}
+	}
+	return "", "", fmt.Errorf("cannot find distinct move target from %s", holders[0])
+}
+
+// WaitForActiveTransfer polls Qdrant cluster state until shard_transfers is non-empty or timeout expires.
+func (c *Client) WaitForActiveTransfer(ctx context.Context, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, n := range c.nodes {
+			var colResp struct {
+				Result struct {
+					ShardTransfers []any `json:"shard_transfers"`
+				} `json:"result"`
+			}
+			err := c.doJSON(ctx, http.MethodGet,
+				fmt.Sprintf("%s/collections/%s/cluster", n.Addr, url.PathEscape(c.collectionName)),
+				nil, &colResp)
+			if err == nil && len(colResp.Result.ShardTransfers) > 0 {
+				return true, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -497,11 +582,8 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-		return adapter.DefiniteError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw))))
-	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return adapter.ClassifyHTTPError(resp.StatusCode, raw)
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

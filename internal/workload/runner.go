@@ -20,6 +20,12 @@ type FaultDriver interface {
 	HealAll(ctx context.Context) error
 }
 
+// ClockSetter lets the runner share its MonotonicClock with FaultDrivers so FaultEvents
+// use the same monotonic nanosecond clock base as history.jsonl.
+type ClockSetter interface {
+	SetClock(clock *history.MonotonicClock)
+}
+
 // RunResult holds paths and in-memory artifacts produced by a single seeded run.
 type RunResult struct {
 	RunDir  string
@@ -62,6 +68,17 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		return nil, err
 	}
 	defer rec.Close()
+
+	if cs, ok := r.faults.(ClockSetter); ok {
+		cs.SetClock(rec.Clock())
+	}
+	if r.faults != nil {
+		defer func() {
+			healCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = r.faults.HealAll(healCtx)
+		}()
+	}
 
 	startedAt := time.Now().UTC().Format(time.RFC3339)
 
@@ -140,9 +157,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 
 	served := history.ServedQueries{
-		TopK:    r.exp.Workload.TopK,
-		Queries: queries,
-		Phases:  make(map[string][]history.QuerySnapshot),
+		TopK:       r.exp.Workload.TopK,
+		Queries:    queries,
+		Phases:     make(map[string][]history.QuerySnapshot),
+		PhaseTimes: make(map[string]int64),
 	}
 
 	// Phase 1: Warmup
@@ -150,7 +168,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		time.Duration(r.exp.Workload.WarmupSec)*time.Second, "warmup", 0); err != nil {
 		return nil, err
 	}
-	served.Phases["baseline"] = r.captureQueries(ctx, nodes[0].Name, queries, false)
+	served.PhaseTimes["baseline"] = rec.Clock().Now()
+	served.Phases["baseline"] = r.captureQueries(ctx, nodes, "", queries, false)
 
 	// Phase 2: Fault Window + Concurrent Clients
 	faultWindow := time.Duration(r.exp.Workload.FaultSec) * time.Second
@@ -161,6 +180,17 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if faultWindow > 0 {
 		faultCtx, cancelFaults := context.WithTimeout(ctx, faultWindow+5*time.Second)
 		defer cancelFaults()
+
+		avoidNode := ""
+		halfSec := int(r.exp.Workload.FaultSec / 2)
+		for _, fSpec := range r.exp.Faults {
+			if (fSpec.Kind == "kill_restart" || fSpec.Kind == "kill_leader" || fSpec.Kind == "stop_start" || fSpec.Kind == "pause" || fSpec.Kind == "move_and_kill_sender") &&
+				fSpec.NodeIndex >= 0 && fSpec.NodeIndex < len(nodes) &&
+				halfSec >= fSpec.AtSec && (fSpec.DurationSec <= 0 || halfSec <= fSpec.AtSec+fSpec.DurationSec+1) {
+				avoidNode = nodes[fSpec.NodeIndex].Name
+				break
+			}
+		}
 
 		// Launch each fault spec concurrently at its scheduled AtSec offset.
 		startTime := time.Now()
@@ -182,7 +212,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					callNano := rec.Clock().Now()
 					ev, ferr := r.faults.ExecuteFault(faultCtx, spec, rng)
 					if ferr != nil {
-						ev.Details = fmt.Sprintf("fault error: %v", ferr)
+						if ev.Details != "" {
+							ev.Details += "; "
+						}
+						ev.Details += fmt.Sprintf("fault error: %v", ferr)
 					}
 					if ev.StartNano == 0 {
 						ev.StartNano = callNano
@@ -211,14 +244,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				return
 			case <-time.After(half):
 			}
-			served.Phases["fault"] = r.captureQueries(ctx, nodes[0].Name, queries, false)
+			served.PhaseTimes["fault"] = rec.Clock().Now()
+			served.Phases["fault"] = r.captureQueries(faultCtx, nodes, avoidNode, queries, false)
 			if r.exp.Workload.ExactSearchDuringFault && r.exp.Target == "qdrant" {
-				served.Phases["fault_exact"] = r.captureQueries(ctx, nodes[0].Name, queries, true)
+				served.Phases["fault_exact"] = r.captureQueries(faultCtx, nodes, avoidNode, queries, true)
 			}
 		}()
 
 		if err := r.runClientWindow(ctx, rec, nodes, vecGen, revCounters, maxKey, hotCount,
-			faultWindow, "fault", 0); err != nil {
+			faultWindow, "fault", 0x4641554C54); err != nil {
 			return nil, err
 		}
 		faultWG.Wait()
@@ -247,10 +281,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
+	expectedHolders := len(nodes)
+	if r.exp.Collection.ReplicationFactor > 0 && r.exp.Collection.ReplicationFactor < len(nodes) {
+		expectedHolders = r.exp.Collection.ReplicationFactor
+	}
+
 	// Phase 4: Quiesce (no writes) + periodic convergence probes
 	quiesceStart := time.Now()
 	quiesceDur := time.Duration(r.exp.Workload.QuiesceSec) * time.Second
-	probes, convergedAtMs := r.runQuiesceAndProbe(ctx, rec.Clock(), nodes, hotCount, quiesceDur)
+	probes, convergedAtMs := r.runQuiesceAndProbe(ctx, rec.Clock(), nodes, hotCount, quiesceDur, expectedHolders)
 
 	// Phase 5: Final Reads & Post-Quiesce Snapshots
 	finalReadDur := time.Duration(r.exp.Workload.FinalReadSec) * time.Second
@@ -260,13 +299,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			return nil, err
 		}
 	}
-	served.Phases["post_quiesce"] = r.captureQueries(ctx, nodes[0].Name, queries, false)
+	served.PhaseTimes["post_quiesce"] = rec.Clock().Now()
+	served.Phases["post_quiesce"] = r.captureQueries(ctx, nodes, "", queries, false)
 
 	// Dump S from every node + strongest read
 	stored := history.StoredState{
 		InitialRevs:       initialRevs,
 		NodeDumps:         make(map[string][]adapter.Point, len(nodes)),
 		LocalSamples:      make(map[string][]adapter.Point, len(nodes)),
+		ExpectedHolders:   expectedHolders,
 		ConvergenceProbes: probes,
 		ConvergedAtMs:     convergedAtMs,
 	}
@@ -290,38 +331,58 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 	sort.Slice(inspectKeys, func(i, j int) bool { return inspectKeys[i] < inspectKeys[j] })
 
-	for _, n := range nodes {
-		pts, derr := r.store.Dump(ctx, n.Name)
-		if derr == nil {
-			stored.NodeDumps[n.Name] = pts
-		}
-		if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
-			if lpts, lerr := li.DumpNodeLocal(ctx, n.Name, inspectKeys); lerr == nil {
-				stored.LocalSamples[n.Name] = lpts
+	holderNodes := nodes
+	if expectedHolders < len(nodes) {
+		if insp, ok := r.store.(adapter.ShardPlacementInspector); ok {
+			if holders, herr := insp.ShardHolders(ctx); herr == nil && len(holders) > 0 {
+				holderSet := make(map[string]bool, len(holders))
+				for _, h := range holders {
+					holderSet[h] = true
+				}
+				var filtered []adapter.Node
+				for _, n := range nodes {
+					if holderSet[n.Name] {
+						filtered = append(filtered, n)
+					}
+				}
+				if len(filtered) > 0 {
+					holderNodes = filtered
+				}
 			}
 		}
 	}
-	// Pick strongest dump from node 0 (or first successful node dump), and overlay
-	// StrongKeyReader results for all touched/hot keys when supported (e.g. Weaviate ALL/QUORUM).
-	if pts, ok := stored.NodeDumps[nodes[0].Name]; ok && len(pts) > 0 {
-		stored.StrongDump = pts
-	} else {
-		for _, n := range nodes {
-			if pts := stored.NodeDumps[n.Name]; len(pts) > 0 {
+
+	for _, n := range nodes {
+		pts, derr := r.store.Dump(ctx, n.Name)
+		if derr != nil {
+			stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("dump %s: %v", n.Name, derr))
+		} else {
+			if len(stored.StrongDump) == 0 && len(pts) > 0 {
 				stored.StrongDump = pts
-				break
+			}
+			stored.NodeDumps[n.Name] = stripVectors(pts)
+		}
+	}
+	if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
+		for _, n := range holderNodes {
+			lpts, lerr := li.DumpNodeLocal(ctx, n.Name, inspectKeys)
+			if lerr != nil {
+				stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("local_dump %s: %v", n.Name, lerr))
+			} else {
+				stored.LocalSamples[n.Name] = stripVectors(lpts)
 			}
 		}
 	}
 	if sr, ok := r.store.(adapter.StrongKeyReader); ok && len(inspectKeys) > 0 {
-		if strongPts, serr := sr.ReadStrongKeys(ctx, inspectKeys); serr == nil {
+		strongPts, serr := sr.ReadStrongKeys(ctx, inspectKeys)
+		if serr != nil {
+			stored.DumpErrors = append(stored.DumpErrors, fmt.Sprintf("strong_read: %v", serr))
+		} else {
 			byID := make(map[uint64]adapter.Point, len(stored.StrongDump)+len(strongPts))
 			for _, p := range stored.StrongDump {
 				byID[p.ID] = p
 			}
-			touchedMap := make(map[uint64]bool, len(inspectKeys))
 			for _, k := range inspectKeys {
-				touchedMap[k] = true
 				delete(byID, k)
 			}
 			for _, p := range strongPts {
@@ -335,7 +396,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			stored.StrongDump = merged
 		}
 	}
-	stored.PostQuiesceAgreed = checkReplicaAgreement(stored.NodeDumps, stored.LocalSamples, nodes)
+	stored.PostQuiesceAgreed = checkReplicaAgreement(stored.NodeDumps, stored.LocalSamples, len(nodes), expectedHolders)
 	if !stored.PostQuiesceAgreed && convergedAtMs >= 0 {
 		stored.ConvergedAtMs = -1
 	} else if stored.PostQuiesceAgreed && stored.ConvergedAtMs < 0 {
@@ -366,10 +427,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if err := history.WriteJSON(r.runDir+"/run.json", meta); err != nil {
 		return nil, err
 	}
-	if err := history.WriteJSON(r.runDir+"/stored_state.json", stored); err != nil {
+	if err := history.WriteCompactJSON(r.runDir+"/stored_state.json", stored); err != nil {
 		return nil, err
 	}
-	if err := history.WriteJSON(r.runDir+"/served_queries.json", served); err != nil {
+	if err := history.WriteCompactJSON(r.runDir+"/served_queries.json", served); err != nil {
 		return nil, err
 	}
 
@@ -414,6 +475,9 @@ func (r *Runner) preloadColdKeys(
 		return nil
 	}
 
+	loadCtx, cancelLoad := context.WithCancel(ctx)
+	defer cancelLoad()
+
 	workers := 8
 	if int(endKey-startKey+1) < workers {
 		workers = int(endKey - startKey + 1)
@@ -430,22 +494,28 @@ func (r *Runner) preloadColdKeys(
 			defer wg.Done()
 			for k := range ch {
 				vec := vecGen.VectorFor(k, 1)
-				if err := r.store.Upsert(ctx, adapter.Point{ID: k, Rev: 1, Vector: vec}, r.writeOpts(nodeName)); err != nil {
+				if err := r.store.Upsert(loadCtx, adapter.Point{ID: k, Rev: 1, Vector: vec}, r.writeOpts(nodeName)); err != nil {
 					errMu.Lock()
 					if firstErr == nil {
 						firstErr = err
 					}
 					errMu.Unlock()
+					cancelLoad()
 					return
 				}
 			}
 		}(node)
 	}
 
+loadLoop:
 	for k := startKey; k <= endKey; k++ {
 		initialRevs[k] = 1
 		revCounters[k].Store(1)
-		ch <- k
+		select {
+		case <-loadCtx.Done():
+			break loadLoop
+		case ch <- k:
+		}
 	}
 	close(ch)
 	wg.Wait()
@@ -700,6 +770,7 @@ func (r *Runner) runQuiesceAndProbe(
 	nodes []adapter.Node,
 	hotCount uint64,
 	quiesceDur time.Duration,
+	expectedHolders int,
 ) ([]history.ConvergenceProbe, int64) {
 	if quiesceDur <= 0 {
 		return nil, 0
@@ -716,13 +787,34 @@ func (r *Runner) runQuiesceAndProbe(
 		hotKeys = append(hotKeys, k)
 	}
 
+	probeNodes := nodes
+	if expectedHolders > 0 && expectedHolders < len(nodes) {
+		if insp, ok := r.store.(adapter.ShardPlacementInspector); ok {
+			if holders, err := insp.ShardHolders(ctx); err == nil && len(holders) > 0 {
+				hset := make(map[string]bool, len(holders))
+				for _, h := range holders {
+					hset[h] = true
+				}
+				var filtered []adapter.Node
+				for _, n := range nodes {
+					if hset[n.Name] {
+						filtered = append(filtered, n)
+					}
+				}
+				if len(filtered) > 0 {
+					probeNodes = filtered
+				}
+			}
+		}
+	}
+
 	var probes []history.ConvergenceProbe
 	var convergedAtMs int64 = -1
 
 	for time.Now().Before(deadline) {
-		nodeMaps := make(map[string]map[uint64]uint64, len(nodes))
+		nodeMaps := make(map[string]map[uint64]uint64, len(probeNodes))
 		if li, ok := r.store.(adapter.LocalReplicaInspector); ok {
-			for _, n := range nodes {
+			for _, n := range probeNodes {
 				pts, err := li.DumpNodeLocal(ctx, n.Name, hotKeys)
 				if err == nil {
 					m := make(map[uint64]uint64, len(pts))
@@ -733,7 +825,7 @@ func (r *Runner) runQuiesceAndProbe(
 				}
 			}
 		}
-		agreed, mismatches := compareNodeMaps(nodeMaps)
+		agreed, mismatches := compareNodeMaps(nodeMaps, expectedHolders)
 		elapsed := time.Since(start).Milliseconds()
 		probes = append(probes, history.ConvergenceProbe{
 			TimestampNano: clock.Now(),
@@ -741,7 +833,7 @@ func (r *Runner) runQuiesceAndProbe(
 			Agreed:        agreed,
 			MismatchKeys:  mismatches,
 		})
-		if agreed && len(nodeMaps) == len(nodes) && convergedAtMs < 0 {
+		if agreed && len(nodeMaps) >= expectedHolders && convergedAtMs < 0 {
 			convergedAtMs = elapsed
 		} else if !agreed {
 			convergedAtMs = -1
@@ -764,11 +856,28 @@ func (r *Runner) runQuiesceAndProbe(
 	return probes, convergedAtMs
 }
 
-func (r *Runner) captureQueries(ctx context.Context, node string, queries [][]float32, exact bool) []history.QuerySnapshot {
+func (r *Runner) captureQueries(ctx context.Context, nodes []adapter.Node, avoidNode string, queries [][]float32, exact bool) []history.QuerySnapshot {
 	snaps := make([]history.QuerySnapshot, len(queries))
+	snapCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var candidates []string
+	for _, n := range nodes {
+		if n.Name != avoidNode {
+			candidates = append(candidates, n.Name)
+		}
+	}
+	if len(candidates) == 0 {
+		for _, n := range nodes {
+			candidates = append(candidates, n.Name)
+		}
+	}
+
+	nodeIdx := 0
 	for i, q := range queries {
+		node := candidates[nodeIdx%len(candidates)]
 		t0 := time.Now()
-		hits, err := r.store.Search(ctx, q, r.exp.Workload.TopK, adapter.SearchOpts{
+		hits, err := r.store.Search(snapCtx, q, r.exp.Workload.TopK, adapter.SearchOpts{
 			Node:        node,
 			Consistency: r.exp.SearchOpts.Consistency,
 			Exact:       exact || r.exp.SearchOpts.Exact,
@@ -777,6 +886,7 @@ func (r *Runner) captureQueries(ctx context.Context, node string, queries [][]fl
 		errClass := "ok"
 		if err != nil {
 			errClass = "indeterminate"
+			nodeIdx++
 		}
 		snaps[i] = history.QuerySnapshot{
 			QueryIndex: i,
@@ -786,6 +896,14 @@ func (r *Runner) captureQueries(ctx context.Context, node string, queries [][]fl
 		}
 	}
 	return snaps
+}
+
+func stripVectors(pts []adapter.Point) []adapter.Point {
+	out := make([]adapter.Point, len(pts))
+	for i, p := range pts {
+		out[i] = adapter.Point{ID: p.ID, Rev: p.Rev}
+	}
+	return out
 }
 
 func (r *Runner) writeOpts(node string) adapter.WriteOpts {
@@ -805,7 +923,10 @@ func pickKey(rng *rand.Rand, hotCount, maxKey uint64) uint64 {
 	return uint64(rng.Intn(int(maxKey)) + 1)
 }
 
-func compareNodeMaps(nodeMaps map[string]map[uint64]uint64) (bool, int) {
+func compareNodeMaps(nodeMaps map[string]map[uint64]uint64, expectedHolders int) (bool, int) {
+	if expectedHolders > 0 && len(nodeMaps) < expectedHolders {
+		return false, 0
+	}
 	if len(nodeMaps) < 2 {
 		return len(nodeMaps) == 1, 0
 	}
@@ -836,8 +957,8 @@ func compareNodeMaps(nodeMaps map[string]map[uint64]uint64) (bool, int) {
 	return mismatches == 0, mismatches
 }
 
-func checkReplicaAgreement(nodeDumps map[string][]adapter.Point, localSamples map[string][]adapter.Point, nodes []adapter.Node) bool {
-	if len(localSamples) >= len(nodes) {
+func checkReplicaAgreement(nodeDumps map[string][]adapter.Point, localSamples map[string][]adapter.Point, totalNodes int, expectedHolders int) bool {
+	if len(localSamples) > 0 {
 		m := make(map[string]map[uint64]uint64, len(localSamples))
 		for n, pts := range localSamples {
 			km := make(map[uint64]uint64, len(pts))
@@ -846,7 +967,7 @@ func checkReplicaAgreement(nodeDumps map[string][]adapter.Point, localSamples ma
 			}
 			m[n] = km
 		}
-		ok, _ := compareNodeMaps(m)
+		ok, _ := compareNodeMaps(m, expectedHolders)
 		if !ok {
 			return false
 		}
@@ -862,6 +983,6 @@ func checkReplicaAgreement(nodeDumps map[string][]adapter.Point, localSamples ma
 		}
 		m[n] = km
 	}
-	ok, _ := compareNodeMaps(m)
+	ok, _ := compareNodeMaps(m, totalNodes)
 	return ok
 }

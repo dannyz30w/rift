@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -65,4 +67,25 @@ func ContainerPID(ctx context.Context, runner CmdRunner, container string) (int,
 		return 0, fmt.Errorf("invalid PID %q for container %s", out, container)
 	}
 	return pid, nil
+}
+
+// CaptureComposeLogs saves `docker compose logs` into outDir/compose.log for triage.
+func CaptureComposeLogs(ctx context.Context, runner CmdRunner, composeFile, outDir, sinceISO string) error {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	if composeFile == "" || outDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	args := []string{"compose", "-f", composeFile, "logs", "--no-color", "--timestamps"}
+	if sinceISO != "" {
+		args = append(args, "--since", sinceISO)
+	}
+	out, err := runner.Run(ctx, "docker", args...)
+	logPath := filepath.Join(outDir, "compose.log")
+	_ = os.WriteFile(logPath, []byte(out), 0o644)
+	return err
 }

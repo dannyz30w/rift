@@ -136,4 +136,58 @@ func TestQdrantAdapterEndpointsAndErrorClassification(t *testing.T) {
 	if cls := adapter.ClassifyError(c.Upsert(ctx, adapter.Point{ID: 0}, adapter.WriteOpts{})); cls != "definite" {
 		t.Fatalf("expected definite for id=0, got %q", cls)
 	}
+	// HTTP 400 consistency/replica rejection must be indeterminate, while HTTP 400 bad payload stays definite.
+	if cls := adapter.ClassifyError(adapter.ClassifyHTTPError(http.StatusBadRequest, []byte(`{"status":{"error":"Write consistency factor 3 cannot be achieved, only 2 active replicas"}}`))); cls != "indeterminate" {
+		t.Fatalf("expected indeterminate for write consistency 400 error, got %q", cls)
+	}
+	if cls := adapter.ClassifyError(adapter.ClassifyHTTPError(http.StatusBadRequest, []byte(`{"status":{"error":"Wrong input: Vector dimension mismatch"}}`))); cls != "definite" {
+		t.Fatalf("expected definite for dimension mismatch 400 error, got %q", cls)
+	}
+}
+
+func TestQdrantShardPlacementInspector(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/collections/test_col/cluster":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"local_shards":    []map[string]any{{"shard_id": 0}},
+					"shard_transfers": []map[string]any{{"shard_id": 0, "from": 1, "to": 3}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"local_shards":    []map[string]any{},
+				"shard_transfers": []any{},
+			},
+		})
+	}))
+	defer srv2.Close()
+
+	c := New([]adapter.Node{
+		{Name: "qdrant-node1", Addr: srv1.URL},
+		{Name: "qdrant-node2", Addr: srv2.URL},
+	})
+	c.collectionName = "test_col"
+	ctx := context.Background()
+
+	holders, err := c.ShardHolders(ctx)
+	if err != nil || len(holders) != 1 || holders[0] != "qdrant-node1" {
+		t.Fatalf("ShardHolders got (%v, %v)", holders, err)
+	}
+	from, to, err := c.FindMovePair(ctx)
+	if err != nil || from != "qdrant-node1" || to != "qdrant-node2" {
+		t.Fatalf("FindMovePair got (%s->%s, %v)", from, to, err)
+	}
+	active, err := c.WaitForActiveTransfer(ctx, 200*1e6)
+	if err != nil || !active {
+		t.Fatalf("WaitForActiveTransfer got (%v, %v)", active, err)
+	}
 }

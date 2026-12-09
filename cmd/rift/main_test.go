@@ -1,21 +1,44 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
 
-func TestParseRunArgsFlagsAfterPath(t *testing.T) {
-	exp, seed, seeds, pts, out, err := parseRunArgs([]string{"experiments/q-01.yaml", "--points", "1000", "--seed", "42", "--out", "tmp_res"})
-	if err != nil {
-		t.Fatalf("parseRunArgs: %v", err)
-	}
-	if exp != "experiments/q-01.yaml" || seed != 42 || seeds != 0 || pts != 1000 || out != "tmp_res" {
-		t.Fatalf("unexpected parsed args: exp=%s seed=%d seeds=%d pts=%d out=%s", exp, seed, seeds, pts, out)
-	}
+	"rift/internal/history"
+)
 
-	exp2, seed2, seeds2, pts2, out2, err := parseRunArgs([]string{"--seeds=20", "--points=100000", "experiments/w-01.yaml"})
+func TestParseRunArgsBooleanFlagsAndPositionals(t *testing.T) {
+	opts, err := parseRunArgs([]string{
+		"--fail-on-violation",
+		"experiments/toyrep-clean.yaml",
+		"--seeds", "3",
+		"--fresh-cluster",
+	})
 	if err != nil {
-		t.Fatalf("parseRunArgs2: %v", err)
+		t.Fatalf("parseRunArgs failed: %v", err)
 	}
-	if exp2 != "experiments/w-01.yaml" || seed2 != 0 || seeds2 != 20 || pts2 != 100000 || out2 != "results" {
-		t.Fatalf("unexpected parsed args2: exp=%s seed=%d seeds=%d pts=%d out=%s", exp2, seed2, seeds2, pts2, out2)
+	if opts.expPath != "experiments/toyrep-clean.yaml" {
+		t.Fatalf("unexpected expPath: %s", opts.expPath)
+	}
+	if !opts.failOnViolation || !opts.freshCluster || opts.seedsCount != 3 {
+		t.Fatalf("unexpected opts: %+v", opts)
+	}
+}
+
+func TestFormatKeyTraceInterleavesOpsAndFaults(t *testing.T) {
+	faults := []history.FaultEvent{
+		{Kind: "partition", Target: "node1", StartNano: 15_000_000, EndNano: 25_000_000},
+	}
+	ops := []history.Op{
+		{Client: 1, Kind: "upsert", Key: 5, Rev: 2, Call: 10_000_000, Return: 12_000_000, ErrClass: "ok"},
+		{Client: 2, Kind: "get", Key: 5, Call: 20_000_000, Return: 22_000_000, ErrClass: "indeterminate"},
+		{Client: 2, Kind: "get", Key: 99, Call: 18_000_000, Return: 19_000_000, ErrClass: "ok"},
+	}
+	lines := formatKeyTrace(5, faults, ops)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 trace lines (2 for key 5 + 1 fault), got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[1], "FAULT partition") {
+		t.Fatalf("expected fault interleaved at t=15ms between t=10ms and t=20ms ops, got: %v", lines)
 	}
 }

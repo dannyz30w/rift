@@ -2,7 +2,7 @@ services:
   qdrant-node1:
     image: qdrant/qdrant:v1.20.3
     container_name: qdrant-node1
-    restart: unless-stopped
+    restart: on-failure:0
     ports:
       - "6333:6333"
       - "6334:6334"
@@ -18,7 +18,7 @@ services:
   qdrant-node2:
     image: qdrant/qdrant:v1.20.3
     container_name: qdrant-node2
-    restart: unless-stopped
+    restart: on-failure:0
     ports:
       - "6343:6333"
       - "6344:6334"
@@ -33,7 +33,7 @@ services:
   qdrant-node3:
     image: qdrant/qdrant:v1.20.3
     container_name: qdrant-node3
-    restart: unless-stopped
+    restart: on-failure:0
     ports:
       - "6353:6333"
       - "6354:6334"

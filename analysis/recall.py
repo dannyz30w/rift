@@ -7,7 +7,7 @@ real data loss by comparing R (served_queries.json) against S rather than E.
 from __future__ import annotations
 
 import csv
-import math
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +149,37 @@ def evaluate_recall(
         }
 
     return phase_summary, csv_rows
+
+
+def load_recall_csv(path: Path) -> dict[str, dict[str, Any]]:
+    """Summarize Go-generated recall.csv so report generation avoids recomputing exact-kNN."""
+    grouped: dict[str, list[dict[str, float]]] = defaultdict(list)
+    with path.open("r", newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            phase = str(row.get("phase") or "")
+            if not phase:
+                continue
+            recall_raw = row.get("exact_recall") if "exact_recall" in row else row.get("recall", "1.0")
+            rec = float(recall_raw or 1.0)
+            top_k = float(row.get("top_k") or 10)
+            lat = float(row.get("latency_ms") or 0.0)
+            missed = max(0, round((1.0 - rec) * top_k))
+            stale = int(float(row.get("stale_hits") or 0))
+            grouped[phase].append({"recall": rec, "missed": missed, "latency_ms": lat, "stale": stale})
+
+    summary: dict[str, dict[str, Any]] = {}
+    for phase_name, items in grouped.items():
+        recalls = [it["recall"] for it in items]
+        lats = [it["latency_ms"] for it in items]
+        summary[phase_name] = {
+            "queries": len(items),
+            "mean_recall": round(float(np.mean(recalls)) if recalls else 1.0, 6),
+            "p50_recall": round(float(np.percentile(recalls, 50)) if recalls else 1.0, 6),
+            "approximation_misses": int(sum(it["missed"] for it in items)),
+            "stale_hits": int(sum(it["stale"] for it in items)),
+            "p95_latency_ms": round(float(np.percentile(lats, 95)) if lats else 0.0, 3),
+        }
+    return summary
 
 
 def write_recall_csv(path: Path, rows: list[dict[str, Any]]) -> None:

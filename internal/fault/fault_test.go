@@ -2,75 +2,169 @@ package fault
 
 import (
 	"context"
-	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"rift/internal/adapter"
+	"rift/internal/config"
+	"rift/internal/history"
 )
 
-type recordedCall struct {
+type recordedCmd struct {
 	name string
 	args []string
 }
 
-type fakeRunner struct {
-	calls   []recordedCall
-	ips     map[string]string
-	failCmd string
+type mockCmdRunner struct {
+	mu   sync.Mutex
+	cmds []recordedCmd
 }
 
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string, error) {
-	f.calls = append(f.calls, recordedCall{name: name, args: args})
-	full := name + " " + strings.Join(args, " ")
-	if f.failCmd != "" && strings.Contains(full, f.failCmd) {
-		return "", fmt.Errorf("simulated failure on %s", full)
-	}
-	if name == "docker" && len(args) >= 4 && args[0] == "inspect" {
-		target := args[len(args)-1]
-		if ip, ok := f.ips[target]; ok {
-			return ip, nil
+func (m *mockCmdRunner) Run(_ context.Context, name string, args ...string) (string, error) {
+	m.mu.Lock()
+	m.cmds = append(m.cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+	m.mu.Unlock()
+	if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+		if len(args) > 2 && strings.Contains(args[2], "Pid") {
+			return "1234", nil
 		}
+		if len(args) > 3 {
+			switch {
+			case strings.HasSuffix(args[3], "node1"):
+				return "172.20.0.2", nil
+			case strings.HasSuffix(args[3], "node2"):
+				return "172.20.0.3", nil
+			default:
+				return "172.20.0.4", nil
+			}
+		}
+		return "172.20.0.2", nil
 	}
 	return "", nil
 }
 
-func TestPeerOnlyPartitionRulesNeverDropDefaultPolicy(t *testing.T) {
-	cmds := BuildPeerPartitionCommands([]string{"172.20.0.3", "172.20.0.4"})
-	if len(cmds) != 4 {
-		t.Fatalf("expected 4 iptables commands, got %d", len(cmds))
+type fakeClusterAdapter struct {
+	nodes          []adapter.Node
+	fromMoved      string
+	toMoved        string
+	waitTransfered bool
+}
+
+func (f *fakeClusterAdapter) Setup(context.Context, adapter.CollectionConfig) error   { return nil }
+func (f *fakeClusterAdapter) Upsert(context.Context, adapter.Point, adapter.WriteOpts) error {
+	return nil
+}
+func (f *fakeClusterAdapter) Delete(context.Context, uint64, adapter.WriteOpts) error { return nil }
+func (f *fakeClusterAdapter) Get(context.Context, uint64, adapter.ReadOpts) (adapter.Point, bool, error) {
+	return adapter.Point{}, false, nil
+}
+func (f *fakeClusterAdapter) Search(context.Context, []float32, int, adapter.SearchOpts) ([]adapter.Hit, error) {
+	return nil, nil
+}
+func (f *fakeClusterAdapter) Dump(context.Context, string) ([]adapter.Point, error) { return nil, nil }
+func (f *fakeClusterAdapter) Nodes() []adapter.Node                                  { return f.nodes }
+func (f *fakeClusterAdapter) Version(context.Context) (string, error)                { return "test", nil }
+func (f *fakeClusterAdapter) HealthCheck(context.Context) error                      { return nil }
+func (f *fakeClusterAdapter) LeaderNode(context.Context) (string, error)             { return f.nodes[0].Name, nil }
+func (f *fakeClusterAdapter) Close() error                                           { return nil }
+func (f *fakeClusterAdapter) ShardHolders(context.Context) ([]string, error) {
+	return []string{"node2", "node3"}, nil
+}
+func (f *fakeClusterAdapter) FindMovePair(context.Context) (string, string, error) {
+	return "node2", "node1", nil
+}
+func (f *fakeClusterAdapter) WaitForActiveTransfer(context.Context, time.Duration) (bool, error) {
+	f.waitTransfered = true
+	return true, nil
+}
+func (f *fakeClusterAdapter) MoveShardOrReplica(_ context.Context, fromNode, toNode string) error {
+	f.fromMoved = fromNode
+	f.toMoved = toNode
+	return nil
+}
+
+func testNodes() []adapter.Node {
+	return []adapter.Node{
+		{Name: "node1", Container: "c1", Sidecar: "s1"},
+		{Name: "node2", Container: "c2", Sidecar: "s2"},
+		{Name: "node3", Container: "c3", Sidecar: "s3"},
 	}
-	for _, c := range cmds {
-		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "-P ") || !strings.Contains(joined, "172.20.0.") {
-			t.Fatalf("partition rule must only drop peer IP, got: %s", joined)
+}
+
+func TestDockerFaultDriverMoveAndKillUsesPlacementAndRestartsSidecar(t *testing.T) {
+	runner := &mockCmdRunner{}
+	store := &fakeClusterAdapter{nodes: testNodes()}
+	clk := history.NewMonotonicClock()
+	drv := NewDockerFaultDriver(runner, store, nil)
+	drv.SetClock(clk)
+
+	// Even with NodeIndex: -1, FindMovePair picks node2 -> node1 instead of panicking or colliding.
+	ev, err := drv.ExecuteFault(context.Background(), config.FaultSpec{
+		Kind:        "move_and_kill_sender",
+		NodeIndex:   -1,
+		DurationSec: 0,
+	}, nil)
+	if err != nil {
+		t.Fatalf("move_and_kill_sender failed: %v", err)
+	}
+	if ev.Target != "node2" {
+		t.Fatalf("expected FaultEvent.Target == node2, got %q", ev.Target)
+	}
+	if store.fromMoved != "node2" || store.toMoved != "node1" {
+		t.Fatalf("expected FindMovePair node2->node1, got %s->%s", store.fromMoved, store.toMoved)
+	}
+	if !store.waitTransfered {
+		t.Fatalf("expected WaitForActiveTransfer to be polled before killing sender")
+	}
+
+	sawKillC2 := false
+	sawStartC2 := false
+	sawRestartS2 := false
+	for _, c := range runner.cmds {
+		if c.name == "docker" && len(c.args) == 2 {
+			if c.args[0] == "kill" && c.args[1] == "c2" {
+				sawKillC2 = true
+			}
+			if c.args[0] == "start" && c.args[1] == "c2" {
+				sawStartC2 = true
+			}
+			if c.args[0] == "restart" && c.args[1] == "s2" {
+				sawRestartS2 = true
+			}
 		}
 	}
+	if !sawKillC2 || !sawStartC2 || !sawRestartS2 {
+		t.Fatalf("expected kill c2, start c2, restart s2 sidecar; got cmds=%+v", runner.cmds)
+	}
 }
 
-func TestIsolateNodeAndHealSymmetric(t *testing.T) {
-	nodes := []adapter.Node{
-		{Name: "n1", Container: "c1", Sidecar: "s1"},
-		{Name: "n2", Container: "c2", Sidecar: "s2"},
-		{Name: "n3", Container: "c3", Sidecar: "s3"},
-	}
-	fr := &fakeRunner{
-		ips: map[string]string{"c1": "10.0.0.11", "c2": "10.0.0.12", "c3": "10.0.0.13"},
-	}
-	rules, err := IsolateNode(context.Background(), fr, nodes[0], nodes)
+func TestHealAllOnCanceledContext(t *testing.T) {
+	runner := &mockCmdRunner{}
+	store := &fakeClusterAdapter{nodes: testNodes()}
+	drv := NewDockerFaultDriver(runner, store, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := drv.ExecuteFault(ctx, config.FaultSpec{
+		Kind:      "asymmetric_partition",
+		NodeIndex: 0,
+	}, nil)
 	if err != nil {
-		t.Fatalf("IsolateNode: %v", err)
+		t.Fatalf("asymmetric_partition failed: %v", err)
 	}
-	if len(rules) != 4 {
-		t.Fatalf("expected 4 partition rules (2 on s1, 1 on s2, 1 on s3), got %d", len(rules))
-	}
-	if err := HealPartitionRules(context.Background(), fr, rules); err != nil {
-		t.Fatalf("HealPartitionRules: %v", err)
-	}
-}
 
-func TestPumbaImagePinned(t *testing.T) {
-	if strings.Contains(PumbaImage, ":latest") || PumbaImage != "ghcr.io/alexei-led/pumba:1.6.0" {
-		t.Fatalf("Pumba image must be pinned to 1.6.0, got %q", PumbaImage)
+	cancel() // canceled caller context must still allow HealAll cleanup
+	if err := drv.HealAll(ctx); err != nil {
+		t.Fatalf("HealAll failed: %v", err)
+	}
+	sawDropDelete := false
+	for _, c := range runner.cmds {
+		if strings.Contains(strings.Join(c.args, " "), "iptables -D") {
+			sawDropDelete = true
+		}
+	}
+	if !sawDropDelete {
+		t.Fatalf("expected iptables -D cleanup even under canceled caller ctx")
 	}
 }

@@ -33,11 +33,13 @@ type SearchOutput struct {
 
 // FaultEvent records a fault injection window in run.json.
 type FaultEvent struct {
-	Kind      string `json:"kind"`
-	Target    string `json:"target"`
-	StartNano int64  `json:"start_nano"`
-	EndNano   int64  `json:"end_nano"`
-	Details   string `json:"details,omitempty"`
+	Kind               string `json:"kind"`
+	Target             string `json:"target"`
+	StartNano          int64  `json:"start_nano"`
+	EndNano            int64  `json:"end_nano"`
+	EffectiveStartNano int64  `json:"effective_start_nano,omitempty"`
+	EffectiveEndNano   int64  `json:"effective_end_nano,omitempty"`
+	Details            string `json:"details,omitempty"`
 }
 
 // RunMeta is saved as run.json in every results/<run-id>/ directory (Hard Rule #5).
@@ -67,13 +69,16 @@ type ConvergenceProbe struct {
 
 // StoredState is saved as stored_state.json and represents S (plus initial bulk load).
 type StoredState struct {
-	InitialRevs       map[uint64]uint64           `json:"initial_revs,omitempty"`
-	NodeDumps         map[string][]adapter.Point  `json:"node_dumps"`
-	StrongDump        []adapter.Point             `json:"strong_dump"`
-	LocalSamples      map[string][]adapter.Point  `json:"local_samples,omitempty"`
-	ConvergenceProbes []ConvergenceProbe          `json:"convergence_probes,omitempty"`
-	ConvergedAtMs     int64                       `json:"converged_at_ms"`
-	PostQuiesceAgreed bool                        `json:"post_quiesce_agreed"`
+	InitialRevs       map[uint64]uint64          `json:"initial_revs,omitempty"`
+	BaselineRevs      map[uint64]uint64          `json:"baseline_revs,omitempty"`
+	NodeDumps         map[string][]adapter.Point `json:"node_dumps"`
+	StrongDump        []adapter.Point            `json:"strong_dump"`
+	LocalSamples      map[string][]adapter.Point `json:"local_samples,omitempty"`
+	ExpectedHolders   int                        `json:"expected_holders,omitempty"`
+	DumpErrors        []string                   `json:"dump_errors,omitempty"`
+	ConvergenceProbes []ConvergenceProbe         `json:"convergence_probes,omitempty"`
+	ConvergedAtMs     int64                      `json:"converged_at_ms"`
+	PostQuiesceAgreed bool                       `json:"post_quiesce_agreed"`
 }
 
 // QuerySnapshot captures search results R for one query in a named phase.
@@ -86,7 +91,8 @@ type QuerySnapshot struct {
 
 // ServedQueries is saved as served_queries.json and represents R for the fixed 200 queries.
 type ServedQueries struct {
-	TopK    int                        `json:"top_k"`
-	Queries [][]float32                `json:"queries"`
-	Phases  map[string][]QuerySnapshot `json:"phases"` // baseline | fault | fault_exact | post_quiesce
+	TopK       int                        `json:"top_k"`
+	Queries    [][]float32                `json:"queries"`
+	Phases     map[string][]QuerySnapshot `json:"phases"` // baseline | fault | fault_exact | post_quiesce
+	PhaseTimes map[string]int64           `json:"phase_times,omitempty"`
 }

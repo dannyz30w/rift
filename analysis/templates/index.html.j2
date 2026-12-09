@@ -13,10 +13,45 @@
     a { color: #38bdf8; text-decoration: none; }
     .clean { color: #22c55e; font-weight: 700; }
     .candidate-violation { color: #ef4444; font-weight: 700; }
+    .harness-error { color: #f59e0b; font-weight: 700; }
   </style>
 </head>
 <body>
 <div class="container">
+  {% if summary %}
+  <div class="card">
+    <h2>Multi-Seed Experiment Summary</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Experiment</th>
+          <th>Seeds</th>
+          <th>Violations</th>
+          <th>Conv. Delay</th>
+          <th>Index Lag</th>
+          <th>Doc. Staleness</th>
+          <th>Recall (min / med / max)</th>
+          <th>Conv. Time (p50 / max)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for exp_id, s in summary.items() %}
+        <tr>
+          <td><strong>{{ exp_id }}</strong></td>
+          <td>{{ s.runs }}</td>
+          <td>{{ s.candidate_violation_runs }}</td>
+          <td>{{ s.convergence_delay_runs }}</td>
+          <td>{{ s.index_lag_runs }}</td>
+          <td>{{ s.documented_staleness_runs }}</td>
+          <td>{{ "%.4f"|format(s.min_recall) }} / {{ "%.4f"|format(s.median_recall) }} / {{ "%.4f"|format(s.max_recall) }}</td>
+          <td>{{ s.convergence_p50_ms }} ms / {{ s.convergence_max_ms }} ms</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
   <div class="card">
     <h1>RIFT Reproducible Experiment Index</h1>
     <p style="color:#94a3b8;">Total runs: {{ runs | length }}</p>

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 )
 
 // ErrDefinite wraps errors that were definitively rejected before reaching
@@ -122,4 +124,30 @@ type BatchUpserter interface {
 // consistency level the database API offers when constructing S.
 type StrongKeyReader interface {
 	ReadStrongKeys(ctx context.Context, keys []uint64) ([]Point, error)
+}
+
+// ShardPlacementInspector is an optional interface for inspecting shard/replica
+// placement and transfer status during move_shard / move_and_kill_sender faults.
+type ShardPlacementInspector interface {
+	ShardHolders(ctx context.Context) ([]string, error)
+	FindMovePair(ctx context.Context) (fromNode, toNode string, err error)
+	WaitForActiveTransfer(ctx context.Context, timeout time.Duration) (bool, error)
+}
+
+// ClassifyHTTPError classifies 4xx/5xx adapter HTTP responses, keeping genuine
+// client validation errors definite while treating consistency/quorum/availability
+// rejections as indeterminate so partial writes cannot hide.
+func ClassifyHTTPError(status int, raw []byte) error {
+	msg := strings.TrimSpace(string(raw))
+	err := fmt.Errorf("HTTP %d: %s", status, msg)
+	if status != 400 && status != 422 {
+		return err
+	}
+	lower := strings.ToLower(msg)
+	for _, kw := range []string{"consistency", "quorum", "replica", "unavailable", "timeout", "consensus", "leader", "not enough"} {
+		if strings.Contains(lower, kw) {
+			return err
+		}
+	}
+	return DefiniteError(err)
 }

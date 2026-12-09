@@ -1,12 +1,22 @@
 package checker
 
 import (
+	"container/heap"
+	"encoding/csv"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 
 	"rift/internal/adapter"
 	"rift/internal/config"
 	"rift/internal/history"
+	"rift/internal/workload"
 )
 
 // ExpectedKeyState captures E for a single key, accounting for concurrent and indeterminate writes.
@@ -22,10 +32,23 @@ type ExpectedKeyState struct {
 	LatestCertainRev uint64
 }
 
+// RecallRow captures per-query exact-kNN recall metrics for recall.csv and report.py.
+type RecallRow struct {
+	Phase      string
+	QueryIndex int
+	Recall     float64
+	HitCount   int
+	TopK       int
+	LatencyMs  float64
+}
+
 // ThreeStateFindings captures raw anomalies derived from E vs S and S vs R before final bucketing.
 type ThreeStateFindings struct {
 	LostAckWrites       []KeyAnomaly
 	ResurrectedDeletes  []KeyAnomaly
+	IllegalWriteAcks    []KeyAnomaly
+	GhostSearchHits     []KeyAnomaly
+	VectorCorruptions   []KeyAnomaly
 	PersistentDiverge   []uint64
 	ConvergenceDelayMs  int64
 	TransientIndexLag   int
@@ -34,6 +57,7 @@ type ThreeStateFindings struct {
 	ExactRecallFault    float64
 	ExactRecallQuiesce  float64
 	ApproximationMisses int
+	RecallRows          []RecallRow
 }
 
 // KeyAnomaly describes a per-key discrepancy between E and S.
@@ -137,11 +161,6 @@ func BuildExpectedState(ops []history.Op, initialRevs map[uint64]uint64) map[uin
 //   - Any other acked upsert u2 overlapping/following u has its rev stored, OR
 //   - Any indeterminate upsert's rev is stored.
 func isAckUpsertLost(e *ExpectedKeyState, sp adapter.Point, exists bool) (bool, string) {
-	// If any indeterminate delete occurred, absence is possible from that point onward.
-	if len(e.IndetDeletes) > 0 {
-		return false, ""
-	}
-
 	// Build map from rev -> upsert Return timestamp for all acked upserts.
 	ackByRev := make(map[uint64]history.Op, len(e.AckUpserts))
 	for _, u := range e.AckUpserts {
@@ -154,13 +173,19 @@ func isAckUpsertLost(e *ExpectedKeyState, sp adapter.Point, exists bool) (bool, 
 
 	// Check initial cold-load rev=1 if no writes touched this key.
 	if len(e.AckUpserts) == 0 && e.InitialRev > 0 && len(e.AckDeletes) == 0 {
-		if !exists || (sp.Rev != e.InitialRev && !indetByRev[sp.Rev]) {
+		if !exists {
+			if len(e.IndetDeletes) > 0 {
+				return false, ""
+			}
+			return true, formatExpectedRev(e.InitialRev)
+		}
+		if sp.Rev != e.InitialRev && !indetByRev[sp.Rev] {
 			return true, formatExpectedRev(e.InitialRev)
 		}
 		return false, ""
 	}
 
-	// Find any acknowledged upsert u not followed/overlapped by any acked delete.
+	// Find latest acknowledged upsert u not followed/overlapped by any acked delete.
 	var mustExist *history.Op
 	for i := range e.AckUpserts {
 		u := &e.AckUpserts[i]
@@ -182,8 +207,11 @@ func isAckUpsertLost(e *ExpectedKeyState, sp adapter.Point, exists bool) (bool, 
 		return false, ""
 	}
 
-	// If missing from S, mustExist was lost!
+	// An indeterminate delete can explain absence (!exists), never a stale revision rollback.
 	if !exists {
+		if len(e.IndetDeletes) > 0 {
+			return false, ""
+		}
 		return true, formatExpectedRev(mustExist.Rev)
 	}
 	// Observed rev matches mustExist or an indeterminate upsert -> valid!
@@ -201,9 +229,21 @@ func isAckUpsertLost(e *ExpectedKeyState, sp adapter.Point, exists bool) (bool, 
 	return true, formatExpectedRev(mustExist.Rev)
 }
 
-// CompareThreeStates evaluates E vs S and S vs R using exact cosine kNN for S vs R.
+// CompareThreeStates evaluates E vs S and S vs R with empty RunMeta (backward-compatible wrapper).
 func CompareThreeStates(
 	exp *config.Experiment,
+	ops []history.Op,
+	stored history.StoredState,
+	served history.ServedQueries,
+) ThreeStateFindings {
+	return CompareThreeStatesWithMeta(exp, history.RunMeta{}, ops, stored, served)
+}
+
+// CompareThreeStatesWithMeta evaluates E vs S, fault-window write-ack legality,
+// vector-to-revision integrity, ghost search hits, and parallel min-heap S vs R recall.
+func CompareThreeStatesWithMeta(
+	exp *config.Experiment,
+	meta history.RunMeta,
 	ops []history.Op,
 	stored history.StoredState,
 	served history.ServedQueries,
@@ -261,6 +301,14 @@ func CompareThreeStates(
 		}
 	}
 
+	// Check illegal ALL/WCF=N write acknowledgments strictly inside confirmed kill/partition windows.
+	findings.IllegalWriteAcks = findIllegalWriteAcks(exp, ops, meta.FaultSchedule)
+
+	// Check deterministic vector-to-revision integrity against VectorFor(seed, dim, id, rev).
+	if exp.Checks.Durability && meta.RunID != "" && exp.Workload.Dim > 0 {
+		findings.VectorCorruptions = verifyVectorIntegrity(meta.Seed, exp.Workload.Dim, storedMap)
+	}
+
 	// Check replica convergence and transient convergence delays.
 	if exp.Checks.Convergence {
 		if !stored.PostQuiesceAgreed {
@@ -282,47 +330,252 @@ func CompareThreeStates(
 		}
 	}
 
-	// 2. Compare S vs R (exact kNN recall + search index lag).
+	// 2. Compare S vs R (exact kNN recall, ghost search hits, and search index lag).
 	if len(storedMap) > 0 && len(served.Queries) > 0 {
-		if snaps, ok := served.Phases["baseline"]; ok && len(snaps) > 0 {
-			r, misses := computeExactRecall(storedMap, served.Queries, snaps, served.TopK)
-			findings.ExactRecallBaseline = r
-			findings.ApproximationMisses += misses
-		}
-		if snaps, ok := served.Phases["fault"]; ok && len(snaps) > 0 {
-			r, _ := computeExactRecall(storedMap, served.Queries, snaps, served.TopK)
-			findings.ExactRecallFault = r
-		}
-		if snaps, ok := served.Phases["post_quiesce"]; ok && len(snaps) > 0 {
-			r, misses := computeExactRecall(storedMap, served.Queries, snaps, served.TopK)
-			findings.ExactRecallQuiesce = r
-			findings.ApproximationMisses += misses
+		// Detect ghost search hits (definitively deleted keys missing from S still served post-quiesce).
+		if exp.Checks.DeleteDurability {
+			findings.GhostSearchHits = findGhostSearchHits(storedMap, expected, served.Phases["post_quiesce"])
 		}
 
-		faultStale := countStaleSearchHits(storedMap, served.Phases["fault"])
-		quiesceStale := countStaleSearchHits(storedMap, served.Phases["post_quiesce"])
+		faultStale := countStaleSearchHitsAtTime(storedMap, stored.InitialRevs, ops, served.PhaseTimes["fault"], served.Phases["fault"])
+		quiesceStale := countStaleSearchHitsAtTime(storedMap, nil, nil, 0, served.Phases["post_quiesce"])
 		if faultStale > 0 && quiesceStale == 0 {
 			findings.TransientIndexLag = faultStale
 		} else if quiesceStale > 0 {
 			findings.PersistentIndexLag = quiesceStale
+		}
+
+		if exp.Checks.Recall {
+			baselineMap := buildBaselineStoredMap(meta.Seed, exp.Workload.Dim, storedMap, stored.InitialRevs, ops, served.PhaseTimes["baseline"])
+			if snaps, ok := served.Phases["baseline"]; ok && len(snaps) > 0 {
+				r, misses, rows := computeExactRecall("baseline", baselineMap, served.Queries, snaps, served.TopK)
+				findings.ExactRecallBaseline = r
+				findings.ApproximationMisses += misses
+				findings.RecallRows = append(findings.RecallRows, rows...)
+			}
+			if snaps, ok := served.Phases["fault"]; ok && len(snaps) > 0 {
+				r, _, rows := computeExactRecall("fault", storedMap, served.Queries, snaps, served.TopK)
+				findings.ExactRecallFault = r
+				findings.RecallRows = append(findings.RecallRows, rows...)
+			}
+			if snaps, ok := served.Phases["post_quiesce"]; ok && len(snaps) > 0 {
+				r, misses, rows := computeExactRecall("post_quiesce", storedMap, served.Queries, snaps, served.TopK)
+				findings.ExactRecallQuiesce = r
+				findings.ApproximationMisses += misses
+				findings.RecallRows = append(findings.RecallRows, rows...)
+			}
 		}
 	}
 
 	return findings
 }
 
-func countStaleSearchHits(storedMap map[uint64]adapter.Point, snaps []history.QuerySnapshot) int {
+func findIllegalWriteAcks(exp *config.Experiment, ops []history.Op, faults []history.FaultEvent) []KeyAnomaly {
+	strictAll := strings.EqualFold(exp.WriteOpts.Consistency, "ALL") ||
+		(exp.Target == "qdrant" && exp.Collection.ReplicationFactor >= 3 && exp.Collection.WriteConsistencyFactor >= exp.Collection.ReplicationFactor)
+	if !strictAll || len(faults) == 0 {
+		return nil
+	}
+	var out []KeyAnomaly
+	for _, ev := range faults {
+		if ev.EffectiveStartNano <= 0 || ev.EffectiveEndNano <= ev.EffectiveStartNano {
+			continue
+		}
+		if strings.Contains(ev.Details, "fault error:") {
+			continue
+		}
+		switch ev.Kind {
+		case "kill_restart", "kill_leader", "kill_all_restart", "stop_start", "pause", "partition", "move_and_kill_sender":
+		default:
+			continue
+		}
+		for _, op := range ops {
+			if (op.Kind != "upsert" && op.Kind != "delete") || op.ErrClass != "ok" {
+				continue
+			}
+			if op.Call >= ev.EffectiveStartNano && op.Return <= ev.EffectiveEndNano {
+				out = append(out, KeyAnomaly{
+					Key:      op.Key,
+					Expected: "unavailable_reject_all_write",
+					Observed: fmt.Sprintf("ok %s rev=%d inside %s on %s", op.Kind, op.Rev, ev.Kind, ev.Target),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func verifyVectorIntegrity(seed int64, dim int, storedMap map[uint64]adapter.Point) []KeyAnomaly {
+	gen := workload.NewVectorGenerator(seed, dim)
+	var out []KeyAnomaly
+	for id, pt := range storedMap {
+		if pt.Rev == 0 || len(pt.Vector) != dim {
+			continue
+		}
+		expVec := gen.VectorFor(id, pt.Rev)
+		sim := cosine64(pt.Vector, expVec)
+		var maxDiff float64
+		for i := range pt.Vector {
+			d := math.Abs(float64(pt.Vector[i] - expVec[i]))
+			if d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if sim < 0.99 || maxDiff > 1e-2 {
+			out = append(out, KeyAnomaly{
+				Key:      id,
+				Expected: fmt.Sprintf("vector(id=%d,rev=%d)", id, pt.Rev),
+				Observed: fmt.Sprintf("mismatch(cos=%.4f,max_diff=%.4f)", sim, maxDiff),
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func findGhostSearchHits(storedMap map[uint64]adapter.Point, expected map[uint64]*ExpectedKeyState, snaps []history.QuerySnapshot) []KeyAnomaly {
+	seen := make(map[uint64]bool)
+	var out []KeyAnomaly
+	for _, sn := range snaps {
+		if sn.ErrClass != "ok" {
+			continue
+		}
+		for _, h := range sn.Hits {
+			if seen[h.ID] {
+				continue
+			}
+			if _, inS := storedMap[h.ID]; inS {
+				continue
+			}
+			if st := expected[h.ID]; st != nil && st.MustBeDeleted {
+				seen[h.ID] = true
+				out = append(out, KeyAnomaly{
+					Key:      h.ID,
+					Expected: "absent_deleted",
+					Observed: fmt.Sprintf("search_hit(rev=%d)", h.Rev),
+				})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func buildBaselineStoredMap(
+	seed int64,
+	dim int,
+	postStored map[uint64]adapter.Point,
+	initialRevs map[uint64]uint64,
+	ops []history.Op,
+	baselineCutoff int64,
+) map[uint64]adapter.Point {
+	if baselineCutoff <= 0 || len(ops) == 0 {
+		return postStored
+	}
+	stateAtBase := make(map[uint64]uint64, len(initialRevs)+64)
+	for k, rev := range initialRevs {
+		if rev > 0 {
+			stateAtBase[k] = rev
+		}
+	}
+	// Apply acknowledged ops ordered by Return <= baselineCutoff.
+	var pre []history.Op
+	for _, op := range ops {
+		if (op.Kind == "upsert" || op.Kind == "delete") && op.ErrClass == "ok" && op.Return <= baselineCutoff {
+			pre = append(pre, op)
+		}
+	}
+	sort.Slice(pre, func(i, j int) bool { return pre[i].Return < pre[j].Return })
+	touched := make(map[uint64]bool)
+	for _, op := range pre {
+		touched[op.Key] = true
+		if op.Kind == "delete" {
+			delete(stateAtBase, op.Key)
+		} else if op.Rev > stateAtBase[op.Key] {
+			stateAtBase[op.Key] = op.Rev
+		}
+	}
+	// Also identify keys touched AFTER baseline so removed/updated hot keys aren't leaked from postStored.
+	for _, op := range ops {
+		if (op.Kind == "upsert" || op.Kind == "delete") && op.Return > baselineCutoff {
+			touched[op.Key] = true
+		}
+	}
+
+	var gen *workload.VectorGenerator
+	out := make(map[uint64]adapter.Point, len(postStored))
+	for id, pt := range postStored {
+		if !touched[id] {
+			out[id] = pt
+		}
+	}
+	for id, rev := range stateAtBase {
+		if sp, ok := postStored[id]; ok && sp.Rev == rev && len(sp.Vector) > 0 {
+			out[id] = sp
+			continue
+		}
+		if dim > 0 {
+			if gen == nil {
+				gen = workload.NewVectorGenerator(seed, dim)
+			}
+			out[id] = adapter.Point{
+				ID:     id,
+				Rev:    rev,
+				Vector: gen.VectorFor(id, rev),
+			}
+		}
+	}
+	return out
+}
+
+func countStaleSearchHitsAtTime(
+	storedMap map[uint64]adapter.Point,
+	initialRevs map[uint64]uint64,
+	ops []history.Op,
+	cutoffNano int64,
+	snaps []history.QuerySnapshot,
+) int {
+	if len(snaps) == 0 {
+		return 0
+	}
+	refRev := make(map[uint64]uint64, len(storedMap))
+	if cutoffNano > 0 && len(ops) > 0 {
+		for k, rev := range initialRevs {
+			if rev > 0 {
+				refRev[k] = rev
+			}
+		}
+		var pre []history.Op
+		for _, op := range ops {
+			if (op.Kind == "upsert" || op.Kind == "delete") && op.ErrClass == "ok" && op.Return <= cutoffNano {
+				pre = append(pre, op)
+			}
+		}
+		sort.Slice(pre, func(i, j int) bool { return pre[i].Return < pre[j].Return })
+		for _, op := range pre {
+			if op.Kind == "delete" {
+				delete(refRev, op.Key)
+			} else if op.Rev > refRev[op.Key] {
+				refRev[op.Key] = op.Rev
+			}
+		}
+	} else {
+		for id, sp := range storedMap {
+			refRev[id] = sp.Rev
+		}
+	}
+
 	stale := 0
 	for _, sn := range snaps {
 		if sn.ErrClass != "ok" {
 			continue
 		}
 		for _, h := range sn.Hits {
-			sp, ok := storedMap[h.ID]
+			expRev, ok := refRev[h.ID]
 			if !ok {
 				continue
 			}
-			if h.Rev > 0 && sp.Rev > h.Rev {
+			if h.Rev > 0 && expRev > h.Rev {
 				stale++
 			}
 		}
@@ -330,7 +583,42 @@ func countStaleSearchHits(storedMap map[uint64]adapter.Point, snaps []history.Qu
 	return stale
 }
 
-func computeExactRecall(storedMap map[uint64]adapter.Point, queries [][]float32, snaps []history.QuerySnapshot, topK int) (float64, int) {
+// WriteRecallCSV writes per-query exact-kNN recall metrics produced by the Go checker
+// so analysis/report.py reuses the single source of truth without duplicating Brute-Force kNN.
+func WriteRecallCSV(path string, rows []RecallRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := csv.NewWriter(f)
+	if err := w.Write([]string{"phase", "query_index", "exact_recall", "hit_count", "top_k", "latency_ms"}); err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if err := w.Write([]string{
+			r.Phase,
+			strconv.Itoa(r.QueryIndex),
+			fmt.Sprintf("%.6f", r.Recall),
+			strconv.Itoa(r.HitCount),
+			strconv.Itoa(r.TopK),
+			fmt.Sprintf("%.3f", r.LatencyMs),
+		}); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
+}
+
+func computeExactRecall(phase string, storedMap map[uint64]adapter.Point, queries [][]float32, snaps []history.QuerySnapshot, topK int) (float64, int, []RecallRow) {
 	if topK <= 0 {
 		topK = 10
 	}
@@ -341,64 +629,147 @@ func computeExactRecall(storedMap map[uint64]adapter.Point, queries [][]float32,
 		}
 	}
 	if len(pts) == 0 || len(snaps) == 0 {
-		return 1.0, 0
+		return 1.0, 0, nil
 	}
+
+	type snapResult struct {
+		recall float64
+		misses int
+		valid  bool
+		row    RecallRow
+	}
+	results := make([]snapResult, len(snaps))
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(snaps) {
+		workers = len(snaps)
+	}
+	jobs := make(chan int, len(snaps))
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				sn := snaps[idx]
+				if sn.ErrClass != "ok" || sn.QueryIndex < 0 || sn.QueryIndex >= len(queries) {
+					continue
+				}
+				q := queries[sn.QueryIndex]
+				exactIDs := exactTopK(pts, q, topK)
+				if len(exactIDs) == 0 {
+					continue
+				}
+				servedSet := make(map[uint64]bool, len(sn.Hits))
+				for _, h := range sn.Hits {
+					servedSet[h.ID] = true
+				}
+				hits := 0
+				misses := 0
+				for _, id := range exactIDs {
+					if servedSet[id] {
+						hits++
+					} else {
+						misses++
+					}
+				}
+				rec := float64(hits) / float64(len(exactIDs))
+				results[idx] = snapResult{
+					recall: rec,
+					misses: misses,
+					valid:  true,
+					row: RecallRow{
+						Phase:      phase,
+						QueryIndex: sn.QueryIndex,
+						Recall:     rec,
+						HitCount:   len(sn.Hits),
+						TopK:       len(exactIDs),
+						LatencyMs:  sn.LatencyMs,
+					},
+				}
+			}
+		}()
+	}
+	for i := range snaps {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 
 	var totalRecall float64
 	var validCount int
 	var totalMisses int
-
-	for _, sn := range snaps {
-		if sn.ErrClass != "ok" || sn.QueryIndex < 0 || sn.QueryIndex >= len(queries) {
+	rows := make([]RecallRow, 0, len(snaps))
+	for _, r := range results {
+		if !r.valid {
 			continue
 		}
-		q := queries[sn.QueryIndex]
-		exactIDs := exactTopK(pts, q, topK)
-		if len(exactIDs) == 0 {
-			continue
-		}
-		servedSet := make(map[uint64]bool, len(sn.Hits))
-		for _, h := range sn.Hits {
-			servedSet[h.ID] = true
-		}
-		hits := 0
-		for _, id := range exactIDs {
-			if servedSet[id] {
-				hits++
-			} else {
-				totalMisses++
-			}
-		}
-		totalRecall += float64(hits) / float64(len(exactIDs))
+		totalRecall += r.recall
+		totalMisses += r.misses
 		validCount++
+		rows = append(rows, r.row)
 	}
 	if validCount == 0 {
-		return 1.0, 0
+		return 1.0, 0, nil
 	}
-	return totalRecall / float64(validCount), totalMisses
+	return totalRecall / float64(validCount), totalMisses, rows
+}
+
+type scoredPoint struct {
+	id    uint64
+	score float64
+}
+
+// minScoreHeap keeps the worst (lowest score / highest ID) top-K candidate at index 0
+// so each point needs at most one comparison and O(log K) sift instead of O(N log N) sort.
+type minScoreHeap []scoredPoint
+
+func (h minScoreHeap) Len() int { return len(h) }
+func (h minScoreHeap) Less(i, j int) bool {
+	if h[i].score == h[j].score {
+		return h[i].id > h[j].id
+	}
+	return h[i].score < h[j].score
+}
+func (h minScoreHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *minScoreHeap) Push(x any)   { *h = append(*h, x.(scoredPoint)) }
+func (h *minScoreHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
 }
 
 func exactTopK(pts []adapter.Point, q []float32, k int) []uint64 {
-	type scored struct {
-		id    uint64
-		score float64
+	if k <= 0 || len(pts) == 0 {
+		return nil
 	}
-	arr := make([]scored, len(pts))
-	for i, p := range pts {
-		arr[i] = scored{id: p.ID, score: cosine64(q, p.Vector)}
+	if k > len(pts) {
+		k = len(pts)
 	}
-	sort.Slice(arr, func(i, j int) bool {
-		if arr[i].score == arr[j].score {
-			return arr[i].id < arr[j].id
+	hp := make(minScoreHeap, 0, k)
+	for _, p := range pts {
+		sc := cosine64(q, p.Vector)
+		if len(hp) < k {
+			heap.Push(&hp, scoredPoint{id: p.ID, score: sc})
+		} else if sc > hp[0].score || (sc == hp[0].score && p.ID < hp[0].id) {
+			hp[0] = scoredPoint{id: p.ID, score: sc}
+			heap.Fix(&hp, 0)
 		}
-		return arr[i].score > arr[j].score
-	})
-	if k > len(arr) {
-		k = len(arr)
 	}
-	out := make([]uint64, k)
-	for i := 0; i < k; i++ {
-		out[i] = arr[i].id
+	sort.Slice(hp, func(i, j int) bool {
+		if hp[i].score == hp[j].score {
+			return hp[i].id < hp[j].id
+		}
+		return hp[i].score > hp[j].score
+	})
+	out := make([]uint64, len(hp))
+	for i := range hp {
+		out[i] = hp[i].id
 	}
 	return out
 }
@@ -426,19 +797,28 @@ func findDivergentKeys(stored history.StoredState) []uint64 {
 	if len(stored.LocalSamples) >= 2 {
 		src = stored.LocalSamples
 	}
-	perKey := make(map[uint64]map[uint64]bool)
+	if len(src) < 2 {
+		return nil
+	}
+	nodeMaps := make([]map[uint64]uint64, 0, len(src))
+	allKeys := make(map[uint64]struct{})
 	for _, pts := range src {
+		m := make(map[uint64]uint64, len(pts))
 		for _, p := range pts {
-			if perKey[p.ID] == nil {
-				perKey[p.ID] = make(map[uint64]bool)
-			}
-			perKey[p.ID][p.Rev] = true
+			m[p.ID] = p.Rev
+			allKeys[p.ID] = struct{}{}
 		}
+		nodeMaps = append(nodeMaps, m)
 	}
 	var out []uint64
-	for k, revs := range perKey {
-		if len(revs) > 1 {
-			out = append(out, k)
+	for k := range allKeys {
+		first, ok0 := nodeMaps[0][k]
+		for _, m := range nodeMaps[1:] {
+			v, ok := m[k]
+			if ok != ok0 || v != first {
+				out = append(out, k)
+				break
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })

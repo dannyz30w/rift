@@ -172,6 +172,19 @@ func WriteJSON(path string, v any) error {
 	return os.WriteFile(path, b, 0o644)
 }
 
+// WriteCompactJSON writes large state artifacts without indentation to avoid
+// multi-hundred-megabyte JSON files at 100k+ vector scale.
+func WriteCompactJSON(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
 // ReadJSON reads a JSON artifact file into dst.
 func ReadJSON(path string, dst any) error {
 	b, err := os.ReadFile(path)

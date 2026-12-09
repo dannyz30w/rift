@@ -94,19 +94,45 @@ type ChecksSection struct {
 }
 
 type ToyRepSection struct {
-	BugDropAckWrite     bool `yaml:"bug_drop_ack_write" json:"bug_drop_ack_write"`
-	BugResurrectDelete  bool `yaml:"bug_resurrect_delete" json:"bug_resurrect_delete"`
-	BugStaleReadQuorum  bool `yaml:"bug_stale_read_quorum" json:"bug_stale_read_quorum"`
-	BugStaleReadOne     bool `yaml:"bug_stale_read_one" json:"bug_stale_read_one"`
-	BugDelayConvergence bool `yaml:"bug_delay_convergence" json:"bug_delay_convergence"`
-	BugSearchIndexLag   bool `yaml:"bug_search_index_lag" json:"bug_search_index_lag"`
-	ConvergenceDelayMs  int  `yaml:"convergence_delay_ms,omitempty" json:"convergence_delay_ms,omitempty"`
+	BugDropAckWrite          bool `yaml:"bug_drop_ack_write" json:"bug_drop_ack_write"`
+	BugResurrectDelete       bool `yaml:"bug_resurrect_delete" json:"bug_resurrect_delete"`
+	BugStaleReadQuorum       bool `yaml:"bug_stale_read_quorum" json:"bug_stale_read_quorum"`
+	BugStaleReadOne          bool `yaml:"bug_stale_read_one" json:"bug_stale_read_one"`
+	BugDelayConvergence      bool `yaml:"bug_delay_convergence" json:"bug_delay_convergence"`
+	BugSearchIndexLag        bool `yaml:"bug_search_index_lag" json:"bug_search_index_lag"`
+	BugIllegalAckDuringFault bool `yaml:"bug_illegal_ack_during_fault" json:"bug_illegal_ack_during_fault"`
+	BugGhostSearchHit        bool `yaml:"bug_ghost_search_hit" json:"bug_ghost_search_hit"`
+	BugTornVector            bool `yaml:"bug_torn_vector" json:"bug_torn_vector"`
+	ConvergenceDelayMs       int  `yaml:"convergence_delay_ms,omitempty" json:"convergence_delay_ms,omitempty"`
 }
 
 // ValidClaims is the canonical set of claim IDs defined in docs/guarantees/.
 var ValidClaims = map[string]bool{
 	"Q1": true, "Q2": true, "Q3": true, "Q4": true, "Q5": true, "Q6": true, "Q7": true,
 	"W1": true, "W2": true, "W3": true, "W4": true, "W5": true, "W6": true, "W7": true, "W8": true,
+}
+
+// ValidFaultKinds enumerates supported fault injection actions.
+var ValidFaultKinds = map[string]bool{
+	"kill_restart":         true,
+	"kill_leader":          true,
+	"kill_all_restart":     true,
+	"stop_start":           true,
+	"pause":                true,
+	"partition":            true,
+	"asymmetric_partition": true,
+	"bridge_partition":     true,
+	"netem_delay":          true,
+	"netem_loss":           true,
+	"move_shard":           true,
+	"move_and_kill_sender": true,
+	"clock_skew":           true,
+}
+
+// PorcupineAllowedClaims lists claims that reason about single-key linearizability / staleness.
+var PorcupineAllowedClaims = map[string]bool{
+	"Q2": true, "Q3": true, "Q4": true, "Q5": true, "Q7": true,
+	"W2": true, "W3": true, "W7": true, "W8": true,
 }
 
 // Load reads and validates an experiment YAML file.
@@ -199,12 +225,32 @@ func (e *Experiment) Validate() error {
 	if e.Workload.Dim <= 0 || e.Workload.Points <= 0 || e.Workload.HotSetSize <= 0 {
 		return fmt.Errorf("workload dim, points, and hot_set_size must be positive")
 	}
+	if e.Workload.HotSetSize > e.Workload.Points {
+		return fmt.Errorf("workload.hot_set_size (%d) cannot exceed workload.points (%d)", e.Workload.HotSetSize, e.Workload.Points)
+	}
 	if e.Workload.Clients <= 0 {
 		return fmt.Errorf("workload.clients must be positive")
 	}
 	sum := e.Workload.UpsertPct + e.Workload.DeletePct + e.Workload.GetPct + e.Workload.SearchPct
 	if sum != 100 {
 		return fmt.Errorf("workload percentages must sum to 100, got %d", sum)
+	}
+	for _, f := range e.Faults {
+		if !ValidFaultKinds[f.Kind] {
+			return fmt.Errorf("unknown fault kind %q", f.Kind)
+		}
+	}
+	if e.Checks.Porcupine {
+		aligned := false
+		for _, c := range e.Claims {
+			if PorcupineAllowedClaims[c] {
+				aligned = true
+				break
+			}
+		}
+		if !aligned {
+			return fmt.Errorf("checks.porcupine=true requires at least one linearizability/staleness claim (e.g. Q3, W3, W7)")
+		}
 	}
 	return nil
 }

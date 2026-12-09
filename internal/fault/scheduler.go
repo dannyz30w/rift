@@ -20,11 +20,19 @@ type DockerFaultDriver struct {
 	nodes  []adapter.Node
 	clock  *history.MonotonicClock
 
-	mu             sync.Mutex
-	partitionRules []PartitionRule
-	pausedNodes    []string
-	killedNodes    []string
-	skewedPIDs     []int
+	mu               sync.Mutex
+	partitionRules   []PartitionRule
+	ingressLossRules []IngressLossRule
+	pausedNodes      []string
+	killedNodes      []string
+	skewedPIDs       []int
+}
+
+// SetClock attaches the workload's MonotonicClock so FaultEvent timestamps share the exact time base as history ops.
+func (d *DockerFaultDriver) SetClock(clock *history.MonotonicClock) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.clock = clock
 }
 
 // NewDockerFaultDriver builds a FaultDriver targeting live Docker Compose nodes.
@@ -72,8 +80,16 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		dur = 3 * time.Second
 	}
 
+	targetName := target.Name
 	var opErr error
 	var details string
+	var effStartNano, effEndNano int64
+
+	restartSidecar := func(n adapter.Node) {
+		if n.Sidecar != "" {
+			_, _ = d.runner.Run(ctx, "docker", "restart", n.Sidecar)
+		}
+	}
 
 	switch spec.Kind {
 	case "kill_restart", "kill_leader":
@@ -81,15 +97,57 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		d.killedNodes = append(d.killedNodes, target.Container)
 		d.mu.Unlock()
 		_, opErr = d.runner.Run(ctx, "docker", "kill", target.Container)
+		if opErr == nil {
+			effStartNano = d.now()
+		}
 		time.Sleep(dur)
+		effEndNano = d.now()
 		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
+		if startErr == nil {
+			restartSidecar(target)
+		}
 		if opErr == nil {
 			opErr = startErr
 		}
-	case "stop_start":
-		_, opErr = d.runner.Run(ctx, "docker", "stop", target.Container)
+	case "kill_all_restart":
+		targetName = "all"
+		d.mu.Lock()
+		for _, n := range d.nodes {
+			d.killedNodes = append(d.killedNodes, n.Container)
+		}
+		d.mu.Unlock()
+		for _, n := range d.nodes {
+			if _, err := d.runner.Run(ctx, "docker", "kill", n.Container); err != nil && opErr == nil {
+				opErr = err
+			}
+		}
+		if opErr == nil {
+			effStartNano = d.now()
+		}
 		time.Sleep(dur)
+		effEndNano = d.now()
+		for _, n := range d.nodes {
+			if _, err := d.runner.Run(ctx, "docker", "start", n.Container); err != nil && opErr == nil {
+				opErr = err
+			} else {
+				restartSidecar(n)
+			}
+		}
+		details = "all nodes killed & restarted"
+	case "stop_start":
+		d.mu.Lock()
+		d.killedNodes = append(d.killedNodes, target.Container)
+		d.mu.Unlock()
+		_, opErr = d.runner.Run(ctx, "docker", "stop", target.Container)
+		if opErr == nil {
+			effStartNano = d.now()
+		}
+		time.Sleep(dur)
+		effEndNano = d.now()
 		_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
+		if startErr == nil {
+			restartSidecar(target)
+		}
 		if opErr == nil {
 			opErr = startErr
 		}
@@ -98,7 +156,11 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		d.pausedNodes = append(d.pausedNodes, target.Container)
 		d.mu.Unlock()
 		_, opErr = d.runner.Run(ctx, "docker", "pause", target.Container)
+		if opErr == nil {
+			effStartNano = d.now()
+		}
 		time.Sleep(dur)
+		effEndNano = d.now()
 		_, unpErr := d.runner.Run(ctx, "docker", "unpause", target.Container)
 		if opErr == nil {
 			opErr = unpErr
@@ -110,23 +172,108 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 		d.mu.Unlock()
 		opErr = pErr
 		if opErr == nil {
+			effStartNano = d.now()
+			time.Sleep(dur)
+			effEndNano = d.now()
+			opErr = HealPartitionRules(ctx, d.runner, rules)
+		}
+	case "asymmetric_partition":
+		peerIdx := 0
+		for i, n := range d.nodes {
+			if n.Name != target.Name {
+				peerIdx = i
+				break
+			}
+		}
+		peer := d.nodes[peerIdx]
+		rules, pErr := AsymmetricPartition(ctx, d.runner, target, peer)
+		d.mu.Lock()
+		d.partitionRules = append(d.partitionRules, rules...)
+		d.mu.Unlock()
+		details = fmt.Sprintf("%s -> %s dropped", target.Name, peer.Name)
+		opErr = pErr
+		if opErr == nil {
+			time.Sleep(dur)
+			opErr = HealPartitionRules(ctx, d.runner, rules)
+		}
+	case "bridge_partition":
+		if len(d.nodes) < 3 {
+			opErr = fmt.Errorf("bridge_partition requires >= 3 nodes, got %d", len(d.nodes))
+			break
+		}
+		other := d.nodes[(spec.NodeIndex+2)%len(d.nodes)]
+		if spec.NodeIndex < 0 {
+			target = d.nodes[0]
+			other = d.nodes[2]
+		}
+		rules, pErr := BridgePartition(ctx, d.runner, target, other)
+		d.mu.Lock()
+		d.partitionRules = append(d.partitionRules, rules...)
+		d.mu.Unlock()
+		details = fmt.Sprintf("%s </-> %s", target.Name, other.Name)
+		opErr = pErr
+		if opErr == nil {
 			time.Sleep(dur)
 			opErr = HealPartitionRules(ctx, d.runner, rules)
 		}
 	case "netem_delay":
 		opErr = ApplyNetemDelay(ctx, d.runner, target.Container, spec.DurationSec, spec.DelayMs, spec.JitterMs)
 	case "netem_loss":
-		opErr = ApplyNetemAndIngressLoss(ctx, d.runner, target, spec.DurationSec, spec.LossPct)
+		rules, lossErr := ApplyNetemAndIngressLoss(ctx, d.runner, target, d.nodes, spec.DurationSec, spec.LossPct)
+		if len(rules) > 0 {
+			d.mu.Lock()
+			d.ingressLossRules = append(d.ingressLossRules, rules...)
+			d.mu.Unlock()
+		}
+		opErr = lossErr
 	case "move_shard", "move_and_kill_sender":
-		peer := d.nodes[(spec.NodeIndex+1)%len(d.nodes)]
+		senderNode := target
+		peerIdx := 0
+		for i, n := range d.nodes {
+			if n.Name != senderNode.Name {
+				peerIdx = i
+				break
+			}
+		}
+		peer := d.nodes[peerIdx]
+		if insp, ok := d.store.(adapter.ShardPlacementInspector); ok {
+			if fn, tn, pairErr := insp.FindMovePair(ctx); pairErr == nil {
+				for _, n := range d.nodes {
+					if n.Name == fn {
+						senderNode = n
+					}
+					if n.Name == tn {
+						peer = n
+					}
+				}
+			}
+		}
 		if cc, ok := d.store.(adapter.ClusterController); ok {
-			opErr = cc.MoveShardOrReplica(ctx, target.Name, peer.Name)
-			details = fmt.Sprintf("%s -> %s", target.Name, peer.Name)
+			targetName = senderNode.Name
+			opErr = cc.MoveShardOrReplica(ctx, senderNode.Name, peer.Name)
+			details = fmt.Sprintf("%s -> %s", senderNode.Name, peer.Name)
 			if opErr == nil && spec.Kind == "move_and_kill_sender" {
-				time.Sleep(500 * time.Millisecond)
-				_, opErr = d.runner.Run(ctx, "docker", "kill", target.Container)
+				if insp, ok := d.store.(adapter.ShardPlacementInspector); ok {
+					detected, _ := insp.WaitForActiveTransfer(ctx, 3*time.Second)
+					if detected {
+						details += " (transfer-triggered)"
+					}
+				} else {
+					time.Sleep(500 * time.Millisecond)
+				}
+				d.mu.Lock()
+				d.killedNodes = append(d.killedNodes, senderNode.Container)
+				d.mu.Unlock()
+				_, opErr = d.runner.Run(ctx, "docker", "kill", senderNode.Container)
+				if opErr == nil {
+					effStartNano = d.now()
+				}
 				time.Sleep(dur)
-				_, startErr := d.runner.Run(ctx, "docker", "start", target.Container)
+				effEndNano = d.now()
+				_, startErr := d.runner.Run(ctx, "docker", "start", senderNode.Container)
+				if startErr == nil {
+					restartSidecar(senderNode)
+				}
 				if opErr == nil {
 					opErr = startErr
 				}
@@ -149,18 +296,25 @@ func (d *DockerFaultDriver) ExecuteFault(ctx context.Context, spec config.FaultS
 	}
 
 	return history.FaultEvent{
-		Kind:      spec.Kind,
-		Target:    target.Name,
-		StartNano: startNano,
-		EndNano:   d.now(),
-		Details:   details,
+		Kind:               spec.Kind,
+		Target:             targetName,
+		StartNano:          startNano,
+		EndNano:            d.now(),
+		EffectiveStartNano: effStartNano,
+		EffectiveEndNano:   effEndNano,
+		Details:            details,
 	}, opErr
 }
 
 func (d *DockerFaultDriver) HealAll(ctx context.Context) error {
+	cleanCtx, cancel := liveCleanupContext(ctx)
+	defer cancel()
+
 	d.mu.Lock()
 	rules := append([]PartitionRule(nil), d.partitionRules...)
 	d.partitionRules = nil
+	lossRules := append([]IngressLossRule(nil), d.ingressLossRules...)
+	d.ingressLossRules = nil
 	paused := append([]string(nil), d.pausedNodes...)
 	d.pausedNodes = nil
 	killed := append([]string(nil), d.killedNodes...)
@@ -170,23 +324,37 @@ func (d *DockerFaultDriver) HealAll(ctx context.Context) error {
 	d.mu.Unlock()
 
 	if len(rules) > 0 {
-		_ = HealPartitionRules(ctx, d.runner, rules)
+		_ = HealPartitionRules(cleanCtx, d.runner, rules)
+	}
+	if len(lossRules) > 0 {
+		_ = HealIngressLossRules(cleanCtx, d.runner, lossRules)
 	}
 	for _, c := range paused {
-		_, _ = d.runner.Run(ctx, "docker", "unpause", c)
+		_, _ = d.runner.Run(cleanCtx, "docker", "unpause", c)
+	}
+	sidecarByContainer := make(map[string]string, len(d.nodes))
+	for _, n := range d.nodes {
+		sidecarByContainer[n.Container] = n.Sidecar
 	}
 	for _, c := range killed {
-		_, _ = d.runner.Run(ctx, "docker", "start", c)
+		if _, err := d.runner.Run(cleanCtx, "docker", "start", c); err == nil {
+			if sc := sidecarByContainer[c]; sc != "" {
+				_, _ = d.runner.Run(cleanCtx, "docker", "restart", sc)
+			}
+		}
 	}
 	for _, p := range pids {
-		_ = ResetClockSkew(ctx, d.runner, p)
+		_ = ResetClockSkew(cleanCtx, d.runner, p)
 	}
 	return nil
 }
 
 func (d *DockerFaultDriver) now() int64 {
-	if d.clock != nil {
-		return d.clock.Now()
+	d.mu.Lock()
+	clk := d.clock
+	d.mu.Unlock()
+	if clk != nil {
+		return clk.Now()
 	}
 	return time.Now().UnixNano()
 }

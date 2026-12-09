@@ -41,7 +41,7 @@ faults:
     skew_ms: 5000
 checks:
   porcupine: false
-  durability: false
+  durability: true
   delete_durability: true
   resurrection_allowed: true
   staleness_allowed: true

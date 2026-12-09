@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"rift/internal/config"
@@ -54,6 +55,9 @@ type VerdictMetrics struct {
 	IndeterminateWrites int     `json:"indeterminate_writes"`
 	PorcupineKeys       int     `json:"porcupine_keys"`
 	PorcupineFailures   int     `json:"porcupine_failures"`
+	PorcupineTimeouts   int     `json:"porcupine_timeouts"`
+	FaultErrors         int     `json:"fault_errors"`
+	DumpErrors          int     `json:"dump_errors"`
 	ConvergenceTimeMs   int64   `json:"convergence_time_ms"`
 	ExactRecallBaseline float64 `json:"exact_recall_baseline"`
 	ExactRecallFault    float64 `json:"exact_recall_fault"`
@@ -96,6 +100,12 @@ func Evaluate(
 			v.Metrics.IndeterminateWrites++
 		}
 	}
+	for _, fe := range meta.FaultSchedule {
+		if strings.Contains(fe.Details, "fault error:") {
+			v.Metrics.FaultErrors++
+		}
+	}
+	v.Metrics.DumpErrors = len(stored.DumpErrors)
 
 	// 1. Porcupine per-key linearizability check (only when enabled or staleness frequency measured).
 	if exp.Checks.Porcupine || exp.Checks.StalenessAllowed {
@@ -105,7 +115,11 @@ func Evaluate(
 		}
 		v.Metrics.PorcupineKeys = len(pRes)
 		for _, r := range pRes {
-			if !r.Linearizable && !r.TimedOut {
+			if r.TimedOut {
+				v.Metrics.PorcupineTimeouts++
+				continue
+			}
+			if !r.Linearizable {
 				v.Metrics.PorcupineFailures++
 				if exp.Checks.StalenessAllowed {
 					claim := PickClaim(exp.Claims, "W7", "Q1")
@@ -133,7 +147,7 @@ func Evaluate(
 	}
 
 	// 2. Three-state comparison (E vs S and S vs R).
-	ts := CompareThreeStates(exp, ops, stored, served)
+	ts := CompareThreeStatesWithMeta(exp, meta, ops, stored, served)
 	v.Metrics.ConvergenceTimeMs = ts.ConvergenceDelayMs
 	v.Metrics.ExactRecallBaseline = ts.ExactRecallBaseline
 	v.Metrics.ExactRecallFault = ts.ExactRecallFault
@@ -147,6 +161,39 @@ func Evaluate(
 			ClaimID: claim,
 			Key:     lost.Key,
 			Summary: fmt.Sprintf("Lost acknowledged write on key %d (expected %s, observed %s)", lost.Key, lost.Expected, lost.Observed),
+		})
+	}
+
+	// Illegal write acknowledgments during unavailability -> candidate-violation.
+	for _, il := range ts.IllegalWriteAcks {
+		claim := PickClaim(exp.Claims, "Q2", "W2")
+		v.Anomalies = append(v.Anomalies, Anomaly{
+			Bucket:  BucketCandidateViolation,
+			ClaimID: claim,
+			Key:     il.Key,
+			Summary: fmt.Sprintf("Illegal ALL/WCF=N write ack on key %d during unavailability (%s)", il.Key, il.Observed),
+		})
+	}
+
+	// Torn vectors / payload-vs-vector revision mismatch -> candidate-violation.
+	for _, tv := range ts.VectorCorruptions {
+		claim := PickClaim(exp.Claims, "Q2", "W2", "Q4", "W8")
+		v.Anomalies = append(v.Anomalies, Anomaly{
+			Bucket:  BucketCandidateViolation,
+			ClaimID: claim,
+			Key:     tv.Key,
+			Summary: fmt.Sprintf("Vector-to-revision integrity mismatch on key %d (%s vs %s)", tv.Key, tv.Expected, tv.Observed),
+		})
+	}
+
+	// Ghost deleted keys still returned by HNSW search after quiesce -> candidate-violation.
+	for _, gh := range ts.GhostSearchHits {
+		claim := PickClaim(exp.Claims, "W5", "Q2", "Q6", "W4")
+		v.Anomalies = append(v.Anomalies, Anomaly{
+			Bucket:  BucketCandidateViolation,
+			ClaimID: claim,
+			Key:     gh.Key,
+			Summary: fmt.Sprintf("Ghost deleted key %d returned in search results after quiesce (%s)", gh.Key, gh.Observed),
 		})
 	}
 
@@ -210,8 +257,8 @@ func Evaluate(
 		})
 	}
 
-	// Approximation error (Recall@k < 1.0).
-	if ts.ApproximationMisses > 0 {
+	// Approximation error (Recall@k < 1.0), only when recall check is enabled.
+	if exp.Checks.Recall && ts.ApproximationMisses > 0 {
 		claim := PickClaim(exp.Claims, "W4", "Q1")
 		v.Anomalies = append(v.Anomalies, Anomaly{
 			Bucket:  BucketApproximation,
@@ -233,11 +280,16 @@ func Evaluate(
 	v.CandidateViolationCnt = v.Buckets[BucketCandidateViolation].Count
 	if v.CandidateViolationCnt > 0 {
 		v.Status = "candidate-violation"
+	} else if v.Metrics.FaultErrors > 0 || v.Metrics.DumpErrors > 0 {
+		v.Status = "harness-error"
 	} else {
 		v.Status = "clean"
 	}
 
 	if runDir != "" {
+		if err := WriteRecallCSV(filepath.Join(runDir, "recall.csv"), ts.RecallRows); err != nil {
+			return nil, fmt.Errorf("write recall.csv: %w", err)
+		}
 		if err := history.WriteJSON(filepath.Join(runDir, "verdicts.json"), v); err != nil {
 			return nil, fmt.Errorf("write verdicts.json: %w", err)
 		}
