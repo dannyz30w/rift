@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>RIFT Report — {{ meta.run_id }}</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b; --bad: #ef4444; --accent: #38bdf8; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.5; }
+    .container { max-width: 1120px; margin: 0 auto; }
+    h1, h2, h3 { margin-top: 0; }
+    .card { background: var(--card); border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; border: 1px solid #334155; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    .kv { background: #0f172a; padding: 10px 12px; border-radius: 6px; }
+    .kv .label { font-size: 12px; color: var(--muted); text-transform: uppercase; }
+    .kv .val { font-size: 16px; font-weight: 600; margin-top: 2px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; text-transform: uppercase; }
+    .badge-clean { background: rgba(34,197,94,0.18); color: var(--ok); }
+    .badge-candidate-violation { background: rgba(239,68,68,0.2); color: var(--bad); }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; font-size: 14px; }
+    th { color: var(--muted); font-weight: 600; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+    img { max-width: 100%; border-radius: 8px; background: #fff; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+      <div>
+        <h1>RIFT Run Report: {{ meta.experiment_id }} — {{ meta.name }}</h1>
+        <div style="color:var(--muted); font-size:14px;">Run ID: <code>{{ meta.run_id }}</code> · Claims: {{ meta.claims | join(', ') }}</div>
+      </div>
+      <span class="badge badge-{{ verdicts.status }}">{{ verdicts.status }}</span>
+    </div>
+    <div class="grid" style="margin-top:14px;">
+      <div class="kv"><div class="label">Target DB</div><div class="val">{{ meta.target }} ({{ meta.db_version }})</div></div>
+      <div class="kv"><div class="label">Seed</div><div class="val">{{ meta.seed }}</div></div>
+      <div class="kv"><div class="label">Operations</div><div class="val">{{ verdicts.metrics.total_ops }} ({{ verdicts.metrics.indeterminate_writes }} indet.)</div></div>
+      <div class="kv"><div class="label">Candidate Violations</div><div class="val">{{ verdicts.candidate_violation_count }}</div></div>
+      <div class="kv"><div class="label">Convergence Time</div><div class="val">{{ verdicts.metrics.convergence_time_ms }} ms</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Five-Bucket Classification</h2>
+    <table>
+      <thead><tr><th>Bucket</th><th>Count</th><th>Interpretation</th></tr></thead>
+      <tbody>
+        <tr><td><code>approximation</code></td><td>{{ verdicts.buckets["approximation"].count }}</td><td>ANN search missed exact top-k neighbor in S (reported as Recall@k)</td></tr>
+        <tr><td><code>index-lag</code></td><td>{{ verdicts.buckets["index-lag"].count }}</td><td>Search index lagged behind S and cleared after quiesce</td></tr>
+        <tr><td><code>documented-staleness</code></td><td>{{ verdicts.buckets["documented-staleness"].count }}</td><td>Allowed by a cited claim in docs/guarantees/</td></tr>
+        <tr><td><code>convergence-delay</code></td><td>{{ verdicts.buckets["convergence-delay"].count }}</td><td>Replicas disagreed during faults and converged after quiesce</td></tr>
+        <tr><td><code>candidate-violation</code></td><td>{{ verdicts.buckets["candidate-violation"].count }}</td><td>Breaks a cited claim and survives quiesce (requires rerun &amp; human review)</td></tr>
+      </tbody>
+    </table>
+    {% if verdicts.anomalies %}
+    <h3 style="margin-top:16px;">Anomaly Details</h3>
+    <table>
+      <thead><tr><th>Bucket</th><th>Claim</th><th>Key</th><th>Summary</th><th>Visualization</th></tr></thead>
+      <tbody>
+        {% for a in verdicts.anomalies %}
+        <tr>
+          <td><code>{{ a.bucket }}</code></td>
+          <td><strong>{{ a.claim_id }}</strong></td>
+          <td>{{ a.key if a.key else "-" }}</td>
+          <td>{{ a.summary }}</td>
+          <td>{% if a.porcupine_html %}<a href="{{ a.porcupine_html }}">{{ a.porcupine_html }}</a>{% else %}-{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+
+  {% if porcupine_files %}
+  <div class="card">
+    <h2>Porcupine Visualizations</h2>
+    <ul>
+      {% for pf in porcupine_files %}
+      <li><a href="{{ pf }}">{{ pf }}</a></li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h2>Exact-kNN Recall Oracle (NumPy over S)</h2>
+    <table>
+      <thead><tr><th>Phase</th><th>Queries</th><th>Mean Recall@{{ top_k }}</th><th>P50 Recall</th><th>Approx. Misses</th><th>Stale Index Hits</th><th>Search P95 (ms)</th></tr></thead>
+      <tbody>
+        {% for pname, stats in recall_summary.items() %}
+        <tr>
+          <td><code>{{ pname }}</code></td>
+          <td>{{ stats.queries }}</td>
+          <td>{{ "%.4f"|format(stats.mean_recall) }}</td>
+          <td>{{ "%.4f"|format(stats.p50_recall) }}</td>
+          <td>{{ stats.approximation_misses }}</td>
+          <td>{{ stats.stale_hits }}</td>
+          <td>{{ stats.p95_latency_ms }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>History Latency Breakdown (Monotonic Clock)</h2>
+    <table>
+      <thead><tr><th>Kind</th><th>Count</th><th>OK</th><th>Indeterminate</th><th>Definite</th><th>P50 (ms)</th><th>P95 (ms)</th><th>P99 (ms)</th></tr></thead>
+      <tbody>
+        {% for kind, ls in latency_stats.items() %}
+        <tr>
+          <td><code>{{ kind }}</code></td>
+          <td>{{ ls.count }}</td>
+          <td>{{ ls.ok }}</td>
+          <td>{{ ls.indeterminate }}</td>
+          <td>{{ ls.definite }}</td>
+          <td>{{ ls.p50_ms }}</td>
+          <td>{{ ls.p95_ms }}</td>
+          <td>{{ ls.p99_ms }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Charts</h2>
+    <div class="charts">
+      <div><img src="charts/latency.png" alt="Operation Latency Chart"></div>
+      <div><img src="charts/recall.png" alt="Recall@k Chart"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Topology &amp; Fault Schedule</h2>
+    <p style="color:var(--muted); font-size:14px;">Harness: {{ meta.harness_version }} · Started: {{ meta.started_at }} · Finished: {{ meta.finished_at }}</p>
+    {% if meta.fault_schedule %}
+    <table>
+      <thead><tr><th>Kind</th><th>Target Node</th><th>Start (ns)</th><th>End (ns)</th><th>Details</th></tr></thead>
+      <tbody>
+        {% for f in meta.fault_schedule %}
+        <tr><td><code>{{ f.kind }}</code></td><td>{{ f.target }}</td><td>{{ f.start_nano }}</td><td>{{ f.end_nano }}</td><td>{{ f.details or "-" }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p>No faults scheduled (baseline run).</p>
+    {% endif %}
+  </div>
+</div>
+</body>
+</html>
