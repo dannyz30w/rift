@@ -1,0 +1,85 @@
+services:
+  qdrant-node1:
+    image: qdrant/qdrant:v1.20.3
+    container_name: qdrant-node1
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+      - "6335:6335"
+    environment:
+      QDRANT__CLUSTER__ENABLED: "true"
+    command: ["./qdrant", "--uri", "http://qdrant-node1:6335"]
+    volumes:
+      - qdrant_data_1:/qdrant/storage
+    networks:
+      - rift-qdrant
+
+  qdrant-node2:
+    image: qdrant/qdrant:v1.20.3
+    container_name: qdrant-node2
+    restart: unless-stopped
+    ports:
+      - "6343:6333"
+      - "6344:6334"
+    environment:
+      QDRANT__CLUSTER__ENABLED: "true"
+    command: ["./qdrant", "--uri", "http://qdrant-node2:6335", "--bootstrap", "http://qdrant-node1:6335"]
+    volumes:
+      - qdrant_data_2:/qdrant/storage
+    networks:
+      - rift-qdrant
+
+  qdrant-node3:
+    image: qdrant/qdrant:v1.20.3
+    container_name: qdrant-node3
+    restart: unless-stopped
+    ports:
+      - "6353:6333"
+      - "6354:6334"
+    environment:
+      QDRANT__CLUSTER__ENABLED: "true"
+    command: ["./qdrant", "--uri", "http://qdrant-node3:6335", "--bootstrap", "http://qdrant-node1:6335"]
+    volumes:
+      - qdrant_data_3:/qdrant/storage
+    networks:
+      - rift-qdrant
+
+  qdrant-net1:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: qdrant-net1
+    network_mode: "service:qdrant-node1"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - qdrant-node1
+
+  qdrant-net2:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: qdrant-net2
+    network_mode: "service:qdrant-node2"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - qdrant-node2
+
+  qdrant-net3:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: qdrant-net3
+    network_mode: "service:qdrant-node3"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - qdrant-node3
+
+volumes:
+  qdrant_data_1:
+  qdrant_data_2:
+  qdrant_data_3:
+
+networks:
+  rift-qdrant:
+    driver: bridge

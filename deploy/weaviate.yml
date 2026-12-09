@@ -1,0 +1,119 @@
+services:
+  weaviate-node1:
+    image: cr.weaviate.io/semitechnologies/weaviate:1.41.2
+    container_name: weaviate-node1
+    restart: on-failure:0
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    environment:
+      QUERY_DEFAULTS_LIMIT: "25"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: "/var/lib/weaviate"
+      DEFAULT_VECTORIZER_MODULE: "none"
+      CLUSTER_HOSTNAME: "node1"
+      CLUSTER_GOSSIP_BIND_PORT: "7100"
+      CLUSTER_DATA_BIND_PORT: "7101"
+      RAFT_JOIN: "node1:8300,node2:8300,node3:8300"
+      RAFT_BOOTSTRAP_EXPECT: "3"
+      REPLICA_MOVEMENT_ENABLED: "true"
+      ASYNC_REPLICATION_CLUSTER_MAX_WORKERS: "4"
+    volumes:
+      - weaviate_data_1:/var/lib/weaviate
+    networks:
+      rift-weaviate:
+        aliases:
+          - node1
+
+  weaviate-node2:
+    image: cr.weaviate.io/semitechnologies/weaviate:1.41.2
+    container_name: weaviate-node2
+    restart: on-failure:0
+    ports:
+      - "8081:8080"
+      - "50052:50051"
+    environment:
+      QUERY_DEFAULTS_LIMIT: "25"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: "/var/lib/weaviate"
+      DEFAULT_VECTORIZER_MODULE: "none"
+      CLUSTER_HOSTNAME: "node2"
+      CLUSTER_JOIN: "node1:7100"
+      CLUSTER_GOSSIP_BIND_PORT: "7100"
+      CLUSTER_DATA_BIND_PORT: "7101"
+      RAFT_JOIN: "node1:8300,node2:8300,node3:8300"
+      RAFT_BOOTSTRAP_EXPECT: "3"
+      REPLICA_MOVEMENT_ENABLED: "true"
+      ASYNC_REPLICATION_CLUSTER_MAX_WORKERS: "4"
+    volumes:
+      - weaviate_data_2:/var/lib/weaviate
+    networks:
+      rift-weaviate:
+        aliases:
+          - node2
+
+  weaviate-node3:
+    image: cr.weaviate.io/semitechnologies/weaviate:1.41.2
+    container_name: weaviate-node3
+    restart: on-failure:0
+    ports:
+      - "8082:8080"
+      - "50053:50051"
+    environment:
+      QUERY_DEFAULTS_LIMIT: "25"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: "/var/lib/weaviate"
+      DEFAULT_VECTORIZER_MODULE: "none"
+      CLUSTER_HOSTNAME: "node3"
+      CLUSTER_JOIN: "node1:7100"
+      CLUSTER_GOSSIP_BIND_PORT: "7100"
+      CLUSTER_DATA_BIND_PORT: "7101"
+      RAFT_JOIN: "node1:8300,node2:8300,node3:8300"
+      RAFT_BOOTSTRAP_EXPECT: "3"
+      REPLICA_MOVEMENT_ENABLED: "true"
+      ASYNC_REPLICATION_CLUSTER_MAX_WORKERS: "4"
+    volumes:
+      - weaviate_data_3:/var/lib/weaviate
+    networks:
+      rift-weaviate:
+        aliases:
+          - node3
+
+  weaviate-net1:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: weaviate-net1
+    network_mode: "service:weaviate-node1"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - weaviate-node1
+
+  weaviate-net2:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: weaviate-net2
+    network_mode: "service:weaviate-node2"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - weaviate-node2
+
+  weaviate-net3:
+    build: ./netfault
+    image: rift-netfault:3.23.8
+    container_name: weaviate-net3
+    network_mode: "service:weaviate-node3"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - weaviate-node3
+
+volumes:
+  weaviate_data_1:
+  weaviate_data_2:
+  weaviate_data_3:
+
+networks:
+  rift-weaviate:
+    driver: bridge
