@@ -410,6 +410,35 @@ func (c *Client) DumpNodeLocal(ctx context.Context, node string, keys []uint64) 
 	return out, nil
 }
 
+// ReadStrongKeys reads each key using consistency_level=ALL (falling back to QUORUM)
+// so S reflects the strongest read Weaviate's API offers.
+func (c *Client) ReadStrongKeys(ctx context.Context, keys []uint64) ([]adapter.Point, error) {
+	out := make([]adapter.Point, 0, len(keys))
+	base := c.nodes[0].Addr
+	for _, k := range keys {
+		uuid := KeyToUUID(k)
+		u := fmt.Sprintf("%s/v1/objects/%s/%s?include=vector&consistency_level=ALL", base, url.PathEscape(c.className), uuid)
+		var obj weaviateObject
+		status, err := c.doJSONWithStatus(ctx, http.MethodGet, u, nil, &obj)
+		if status == http.StatusNotFound {
+			continue
+		}
+		if err != nil {
+			// Fallback to QUORUM if a replica is still recovering.
+			uQ := fmt.Sprintf("%s/v1/objects/%s/%s?include=vector&consistency_level=QUORUM", base, url.PathEscape(c.className), uuid)
+			statusQ, errQ := c.doJSONWithStatus(ctx, http.MethodGet, uQ, nil, &obj)
+			if statusQ == http.StatusNotFound {
+				continue
+			}
+			if errQ != nil {
+				return nil, errQ
+			}
+		}
+		out = append(out, obj.toPoint(k))
+	}
+	return out, nil
+}
+
 func (c *Client) LeaderNode(ctx context.Context) (string, error) {
 	// Weaviate data objects are leaderless (claim W1); return first healthy node.
 	for _, n := range c.nodes {

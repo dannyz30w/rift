@@ -31,7 +31,7 @@ workload:
   top_k: 10
   warmup_sec: 5
   fault_sec: 10
-  quiesce_sec: 15
+  quiesce_sec: 35
   final_read_sec: 3
 checks:
   porcupine: false

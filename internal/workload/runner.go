@@ -162,14 +162,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		faultCtx, cancelFaults := context.WithTimeout(ctx, faultWindow+5*time.Second)
 		defer cancelFaults()
 
-		// Launch fault scheduler goroutine
-		faultWG.Add(1)
-		go func() {
-			defer faultWG.Done()
-			rng := rand.New(rand.NewSource(r.seed ^ 0x4641554C))
-			startTime := time.Now()
-			for _, f := range r.exp.Faults {
-				wait := time.Duration(f.AtSec)*time.Second - time.Since(startTime)
+		// Launch each fault spec concurrently at its scheduled AtSec offset.
+		startTime := time.Now()
+		for _, fSpec := range r.exp.Faults {
+			f := fSpec
+			faultWG.Add(1)
+			go func(spec config.FaultSpec) {
+				defer faultWG.Done()
+				wait := time.Duration(spec.AtSec)*time.Second - time.Since(startTime)
 				if wait > 0 {
 					select {
 					case <-faultCtx.Done():
@@ -178,8 +178,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					}
 				}
 				if r.faults != nil {
+					rng := rand.New(rand.NewSource(r.seed ^ 0x4641554C ^ int64(spec.AtSec)*31 ^ int64(spec.NodeIndex)*17))
 					callNano := rec.Clock().Now()
-					ev, ferr := r.faults.ExecuteFault(faultCtx, f, rng)
+					ev, ferr := r.faults.ExecuteFault(faultCtx, spec, rng)
 					if ferr != nil {
 						ev.Details = fmt.Sprintf("fault error: %v", ferr)
 					}
@@ -193,8 +194,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					faultEvents = append(faultEvents, ev)
 					faultMu.Unlock()
 				}
-			}
-		}()
+			}(f)
+		}
 
 		// Capture mid-fault search snapshots halfway through the fault window
 		var snapWG sync.WaitGroup
@@ -300,7 +301,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 		}
 	}
-	// Pick strongest dump from node 0 (or first successful node dump).
+	// Pick strongest dump from node 0 (or first successful node dump), and overlay
+	// StrongKeyReader results for all touched/hot keys when supported (e.g. Weaviate ALL/QUORUM).
 	if pts, ok := stored.NodeDumps[nodes[0].Name]; ok && len(pts) > 0 {
 		stored.StrongDump = pts
 	} else {
@@ -309,6 +311,28 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				stored.StrongDump = pts
 				break
 			}
+		}
+	}
+	if sr, ok := r.store.(adapter.StrongKeyReader); ok && len(inspectKeys) > 0 {
+		if strongPts, serr := sr.ReadStrongKeys(ctx, inspectKeys); serr == nil {
+			byID := make(map[uint64]adapter.Point, len(stored.StrongDump)+len(strongPts))
+			for _, p := range stored.StrongDump {
+				byID[p.ID] = p
+			}
+			touchedMap := make(map[uint64]bool, len(inspectKeys))
+			for _, k := range inspectKeys {
+				touchedMap[k] = true
+				delete(byID, k)
+			}
+			for _, p := range strongPts {
+				byID[p.ID] = p
+			}
+			merged := make([]adapter.Point, 0, len(byID))
+			for _, p := range byID {
+				merged = append(merged, p)
+			}
+			sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+			stored.StrongDump = merged
 		}
 	}
 	stored.PostQuiesceAgreed = checkReplicaAgreement(stored.NodeDumps, stored.LocalSamples, nodes)

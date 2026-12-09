@@ -117,3 +117,9 @@ type LocalReplicaInspector interface {
 type BatchUpserter interface {
 	UpsertBatch(ctx context.Context, pts []Point, w WriteOpts) error
 }
+
+// StrongKeyReader is an optional interface for reading keys with the strongest
+// consistency level the database API offers when constructing S.
+type StrongKeyReader interface {
+	ReadStrongKeys(ctx context.Context, keys []uint64) ([]Point, error)
+}
